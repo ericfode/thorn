@@ -132,6 +132,7 @@ priv fn scan_arguments(mode: str, raw: Vec<str>) -> CliArgs {
                     parsed.error = "expected a target after --platform"
                 } else {
                     if raw[i] == "" { parsed.error = "expected a target after --platform" }
+                    if parsed.platform != "" { parsed.error = "specify --platform only once" }
                     parsed.platform = raw[i].clone()
                     i += 1
                 }
@@ -241,13 +242,18 @@ priv fn test_request(parsed: CliArgs) -> (thorn.Target, thorn.TestOptions) needs
         if selectors_only { options.checks.push(arg.clone()); continue }
         if arg == "--" { selectors_only = true; continue }
         if arg.starts_with("-") { fail usage_hint("unexpected argument $arg", "try thorn help test") }
-        if test_path(arg) {
-            if i != 0 { fail usage("expected at most one recipe or directory before the check selectors") }
+        let explicit = test_path(arg)
+        if explicit && i != 0 { fail usage("expected at most one recipe or directory before the check selectors") }
+        // A lone bare name always selects a check, even if a directory has
+        // the same name. Before other selectors, accept a directory shorthand.
+        if explicit || (i == 0 && parsed.args.len() > 1) {
             let path = normalize_path(arg)
             let resolved = std.sys.Fs.resolve(path) ?? path.clone()
             let directory = try { std.sys.Fs.stat(resolved)?.kind == std.sys.FileKind.Dir } catch { _ => false }
-            if directory { target.directory = path } else { target.recipe = path }
-        } else { options.checks.push(arg.clone()) }
+            if directory { target.directory = path; continue }
+            if explicit { target.recipe = path; continue }
+        }
+        options.checks.push(arg.clone())
     }
     (target, options)
 }

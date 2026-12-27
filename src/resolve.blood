@@ -70,9 +70,12 @@ priv fn resolve_locked(config: Config, target: Target, require_lock: bool, captu
         if entry == "" {
             entry = if exists("$project/project.js")? { "project.js" } else if exists("$project/thorn.js")? { "thorn.js" } else { "package.js" }
             if !exists("$project/$entry")? { fail fault(.NotFound, "no recipe in this directory", "pass a package or create thorn.js") }
+            entry = "$project/$entry"
+        } else {
+            entry = normalize_path(entry)
+            if !is_absolute(entry) { entry = "$project/$entry" }
+            if !exists(entry)? { fail fault(.NotFound, "missing recipe: $entry", "") }
         }
-        entry = normalize_path(entry)
-        if !is_absolute(entry) { entry = "$project/$entry" }
         entry = absolute(entry)?
         project = parent(entry)
     }
@@ -104,7 +107,8 @@ priv fn evaluate(cfg: Config, entry: str, code: str, root: u64, modules: Vec<str
     spec.purpose = ps.Purpose.Plan
     spec.mode = ps.Mode.Plan { no_clock: "no clock in recipes", no_random: "no randomness in recipes" }
     spec.limits.timeout_ms = .Some(5000u64)
-    let script = "$code\nreturn JSON.stringify(finish($root, ${std.json.encode(cfg.platform)}));"
+    let packages_only = cfg.transient && cfg.selection is .Build
+    let script = "$code\nreturn JSON.stringify(finish($root, ${std.json.encode(cfg.platform)}, $packages_only));"
     let outcome = provide { ps.NoHost, ps.InternalSecrets } {
         // Error.stack is visible to pure recipes. Keep the real path only
         // in host diagnostics, never in the evaluator's script name.

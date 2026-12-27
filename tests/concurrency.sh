@@ -15,6 +15,7 @@ trap 'chmod -R u+w "$work"; rm -rf "$work"' EXIT
 python3 -I -u - "$work" "${THORN_BIN:-$PWD/thorn}" "$platform" <<'PY'
 from collections import Counter
 import fcntl
+from glob import escape, iglob
 import hashlib
 import json
 import os
@@ -67,10 +68,14 @@ class Scenario:
     def stderr(self, process):
         return self.processes[process][1].read_text()
 
+    def scratch(self, pattern):
+        # A worker may remove any intermediate directory while we scan it.
+        return map(Path, iglob(f"{escape(str(self.home / 'tmp'))}/{pattern}"))
+
     def scan(self):
         # Keep each log open across workspace cleanup to count sandbox
         # attempts independently of the records that make it to the store.
-        for path in (self.home / "tmp").glob("run-*/*/build.log"):
+        for path in self.scratch("run-*/*/build.log"):
             if path not in self.logs:
                 try:
                     self.logs[path] = path.open("rb")
@@ -88,7 +93,7 @@ class Scenario:
 
     def gates(self, name):
         gates = []
-        for marker in (self.home / "tmp").glob("run-*/*/result.casket-*/outputs/output_out/started"):
+        for marker in self.scratch("run-*/*/result.casket-*/outputs/output_out/started"):
             try:
                 if marker.read_text().strip() == name:
                     gates.append(marker.with_name("proceed"))
@@ -331,7 +336,7 @@ def recover_owner():
     print("SIGKILL: waiting caller rebuilt, verified reuse passed, locks released and scratch swept")
 
 
-def profile_and_project_lock():
+def profile_and_project_lock(slots):
     case = Scenario("profile-and-lock")
     project = case.directory / "project"
     project.mkdir()
@@ -348,14 +353,18 @@ def profile_and_project_lock():
         recipe(project, name, f'thorn.import("{name}")')
     recipe(project, "project", *(f'thorn.import("{name}")' for name in names))
     installs = [case.start("install", "--json", name) for name in names]
-    case.wait("both install sandboxes running", lambda: set(case.markers("start")) == set(names))
-    for name in names:
+    case.wait("install sandboxes running", lambda: len(case.markers("start")) == slots)
+    released = set()
+    while len(released) < len(names):
+        case.wait("next install ready", lambda: set(case.markers("start")) - released)
+        name = next(iter(set(case.markers("start")) - released))
         case.release(name)
+        released.add(name)
     assert [json.loads(raw)[0]["current"] for raw in case.finish(*installs)] == [f"{name}@1.0.0" for name in names]
     entries = json.loads(case.run("list", "--json"))
     assert {entry["name"] for entry in entries} == set(names), entries
     assert case.markers("start") == {name: 1 for name in names}
-    peak_overlap([Path(entry["path"]) for entry in entries], 2)
+    peak_overlap([Path(entry["path"]) for entry in entries], slots)
     for name in names:
         command = case.user / ".local" / "bin" / name
         assert subprocess.check_output([command], text=True, timeout=5) == f"{name}\n"
@@ -469,12 +478,15 @@ def warm_sources():
 
 try:
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
-    assert cpus is not None and cpus >= 2, "the overlap cases need at least two available CPUs"
+    slots = min(cpus or 1, 2)
     prepare_worktrees()
     single_flight()
-    bounded_parallelism()
+    if slots == 2:
+        bounded_parallelism()
+    else:
+        print("skipping two-slot overlap cases on a single CPU")
     recover_owner()
-    profile_and_project_lock()
+    profile_and_project_lock(slots)
     gc_live_outputs()
     same_home_peer()
     warm_sources()

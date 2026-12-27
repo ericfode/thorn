@@ -147,7 +147,7 @@ function evaluate(id, platform, redirects, config) {
 }
 
 // References are local to one action. Inserting an unrelated root cannot change a build key.
-function finish(entry, platform) {
+function finish(entry, platform, packagesOnly = false) {
   const value = evaluate(entry, platform, [])
   for (const rule of rules) if (!used.has(rule.id)) throw new Error("unused replacement: " + rule.from)
   const steps = []
@@ -191,9 +191,10 @@ function finish(entry, platform) {
     for (const tool of spec.tools ?? []) addTool(tool)
     if (def.check) {
       for (const input of spec.inputs ?? []) {
-        if (paths.has(input)) arg(input)
-        else if (input && typeof input.path === "function") arg(input.path())
-        else throw new Error("check inputs must contain packages or .path() references")
+        let token = input
+        if (!paths.has(token) && input && typeof input.path === "function") token = input.path()
+        if (!paths.has(token)) throw new Error("check inputs must contain packages or .path() references")
+        arg(token)
       }
     }
     // A build step gets its requires as inputs, a merged read-only $deps prefix,
@@ -275,6 +276,9 @@ function finish(entry, platform) {
   const names = new Set()
   for (const pkg of exportedPackages(value)) {
     const def = packages.get(pkg)
+    // The synthetic package list combines independent publications. Their
+    // private check names need not be unique across an install or build.
+    if (packagesOnly && def.check) continue
     const index = visit(pkg)
     if (!def.check) roots.push(index)
     else {

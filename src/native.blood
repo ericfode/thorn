@@ -6,6 +6,7 @@ pub extern service Sys {
     fn tail(path: std.ffi.CStr) -> Option<str> = "thorn_log_tail";
     fn self_path() -> Option<str> = "thorn_self";
     fn host_cpus() -> u64 = "thorn_host_cpus";
+    fn acknowledge_cancel() = "thorn_acknowledge_cancel";
     fn worker(exe: std.ffi.CStr, work: std.ffi.CStr) -> i32 = "thorn_worker";
     fn poll_worker(handle: i32) -> i32 = "thorn_poll_worker";
     fn cancel_worker(handle: i32) = "thorn_cancel_worker";

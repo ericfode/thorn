@@ -4,6 +4,11 @@ while IFS= read -r name; do
   [[ $name == THORN_BIN ]] || unset "$name"
 done < <(compgen -e | grep '^THORN_' || true)
 
+# Match thorn_host_cpus, including a Linux task's CPU affinity.
+available_cpus() {
+  python3 -I -c 'import os; print(len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1)'
+}
+
 # An offline registry whose hello builds without downloads, for tests that
 # exercise the CLI and library rather than the real catalog.
 hello_registry() {

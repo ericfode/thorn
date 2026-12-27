@@ -7,7 +7,7 @@ mkdir -p .cache || exit 1
 test_config=$(mktemp -d "$PWD/.cache/test-config.XXXXXXXX") || exit 1
 trap 'rm -rf "$test_config"' EXIT
 # Some tests set their own HOME without sourcing lib.sh.
-unset THORN_PEERS THORN_PEERS_CONFIG
+unset THORN_PEERS THORN_PEERS_CONFIG THORN_LOCAL_JOBS THORN_CORES
 export XDG_CONFIG_HOME=$test_config
 if [[ $(uname -s) == Darwin ]]; then
   offline=(tests/macos.sh tests/profile.sh tests/deps.sh tests/stage-install.sh tests/audit-libs.sh)

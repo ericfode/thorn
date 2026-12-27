@@ -286,8 +286,11 @@ priv fn serve_operation(engine: Engine, options: ServeOptions, msg: Envelope, bl
             ServerReply { kind: "stored", body: "{}" }
         },
         "build" => {
-            defer { log = log_tail("${cfg.tmp}/work/build.log") }
-            let result = serve_build(cfg, options, msg.rid, serve_body<PeerBuild>(msg)?)?
+            let build = serve_body<PeerBuild>(msg)?
+            // Checks return a verified, normalized transcript in the receipt.
+            // A raw log event would also print it without --logs.
+            defer { if !is_check(build.identity.action) { log = log_tail("${cfg.tmp}/work/build.log") } }
+            let result = serve_build(cfg, options, msg.rid, build)?
             ServerReply { kind: "built", body: std.json.encode(result) }
         },
         _ => fail serve_error("protocol", "expected a peer request"),
@@ -299,7 +302,7 @@ priv fn serve_failure(error: PeerError) -> ServerReply {
     let issue = error.problem
     if issue.message.len > 8192 { bounded.problem.message = issue.message[0..std.text.floor_char_boundary(issue.message, 8192)].clone() }
     if issue.diagnostic.len > 8192 { bounded.problem.diagnostic = issue.diagnostic[0..std.text.floor_char_boundary(issue.diagnostic, 8192)].clone() }
-    ServerReply { kind: "error", body: std.json.encode(bounded), keep_open: error.code != "protocol" }
+    ServerReply { kind: "error", body: std.json.encode(bounded), keep_open: error.code != "protocol" && !(issue.kind is .Cancelled) }
 }
 
 // Transfers are outside the sweep barrier. The per-directory lease keeps

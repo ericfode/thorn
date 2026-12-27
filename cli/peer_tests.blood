@@ -242,6 +242,8 @@ test "test rejects misplaced and incomplete options while keeping the JSON error
     }
     let duplicate = scan_arguments("test", ["--cores", "1", "--cores", "2"])
     assert duplicate.error.contains("only once")
+    let conflicting = scan_arguments("test", ["--platform", "linux-amd64", "--platform", "darwin-arm64"])
+    assert conflicting.error.contains("only once")
     provide { std.sim.SimEnvStore, std.sim.SimSysEnv } {
         assert core_limit(.None)? == 4
         std.sim.EnvCtrl.set("THORN_CORES", "5")

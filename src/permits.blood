@@ -46,8 +46,14 @@ priv fn try_grant(cfg: Config, requested: u64) -> Grant needs { Machine } fails 
     grant
 }
 
-priv fn cancelled(opts: Options) needs { Machine } fails { Problem } {
-    if std.tasks.scope_cancelled() || (opts.cancel_on_signal && casket.requested(.PendingSignals)) {
-        fail fault(.Cancelled, "build cancelled", "")
+priv fn cancellation_requested(signals: bool) -> bool needs { Machine } {
+    if signals && casket.requested(.PendingSignals) {
+        Sys.acknowledge_cancel()
+        return true
     }
+    std.tasks.scope_cancelled()
+}
+
+priv fn cancelled(opts: Options) needs { Machine } fails { Problem } {
+    if cancellation_requested(opts.cancel_on_signal) { fail fault(.Cancelled, "build cancelled", "") }
 }

@@ -34,9 +34,10 @@ priv fn poll_response(mut link: PeerLink, expected: str, wait_ns: u64) -> Option
         update.peer = link.name.clone()
         update.sent_bytes = 0
         update.received_bytes = 0
-        link.diagnostics += update.message.len + update.subject.len + update.version.len
+        link.diagnostics += update.message.len + update.subject.len + update.version.len + update.wait_reason.len
         if link.diagnostics > 65536 { fail protocol_error("excessive peer diagnostics") }
-        Events.emit(update)
+        // Older check-capable servers can send the unnormalized sandbox log.
+        if !link.check_job || !(update.phase is .PeerLog) { Events.emit(update) }
         return .None
     }
     if msg.kind != expected && msg.kind != "error" { fail protocol_error("unexpected ${msg.kind}, expected $expected") }
@@ -90,11 +91,12 @@ priv fn probe(peer: Peer, signals: bool) -> PeerStatus needs { Machine } fails {
     handshake(mut link, peer)?
 }
 
-priv fn confirm_site(mut link: PeerLink, site: Site) -> PeerStatus needs { Machine } fails { Problem } {
+priv fn confirm_site(mut link: PeerLink, site: Site, features: Vec<str>) -> PeerStatus needs { Machine } fails { Problem } {
     let status = handshake(mut link, site.peer)?
     if std.json.encode(status.builder) != std.json.encode(site.status.builder) {
         fail fault(.Integrity, "builder fingerprint changed for ${site.peer.name}", "")
     }
+    if !supports_features(status, features) { fail peer_io(site.peer.name, "required features unavailable") }
     status
 }
 
@@ -299,7 +301,7 @@ priv fn get_record(cfg: Config, mut link: PeerLink, c: Candidate, expected: str)
 priv fn fetch_from_site(cfg: Config, site: Site, c: Candidate, expected: str) -> str needs { Machine } fails { Problem } {
     let link = connect_peer(site.peer, cfg.options.cancel_on_signal)?
     defer { close_peer(move link) }
-    let _ = confirm_site(mut link, site)?
+    let _ = confirm_site(mut link, site, c.features)?
     get_record(cfg, mut link, c, expected)?
 }
 
@@ -344,9 +346,9 @@ priv fn upload_tree(cfg: Config, mut link: PeerLink, candidate: Candidate) needs
 // GC can have removed) an input since the initial plan-wide inventory.
 priv fn prepare_remote(cfg: Config, site: Site, mut link: PeerLink, s: Step, c: Candidate, built: Vec<Built>)
     -> Option<Built> needs { Machine } fails { Problem } {
-    let status = confirm_site(mut link, site)?
+    let status = confirm_site(mut link, site, c.features)?
     let network = site.peer.allow_network && status.allow_network && cfg.options.github_repo == ""
-    if status.cache_only || !supports_features(status, c.features) || (s.action.network != "" && !network) || (s.action.script != "" && !status.can_script) {
+    if status.cache_only || (s.action.network != "" && !network) || (s.action.script != "" && !status.can_script) {
         fail peer_io(site.peer.name, "execution unavailable")
     }
     if !c.shareable && !site.peer.allow_private { fail problem("private peer transfer denied") }
@@ -393,6 +395,7 @@ priv fn prepare_remote(cfg: Config, site: Site, mut link: PeerLink, s: Step, c: 
         id: c.id.clone(), identity: c.identity.clone(), version: s.version.clone(),
         input_digests: sums, allow_network: network,
     }
+    link.check_job = is_check(c.identity.action)
     send_request(mut link, "build", std.json.encode(request), "")?
     .None
 }
@@ -408,7 +411,7 @@ priv fn download_result(cfg: Config, mut link: PeerLink, s: Step, c: Candidate, 
 priv fn reconcile(cfg: Config, site: Site, s: Step, c: Candidate) -> Built needs { Machine } fails { Problem } {
     let link = connect_peer(site.peer, cfg.options.cancel_on_signal)?
     defer { close_peer(move link) }
-    let _ = confirm_site(mut link, site)?
+    let _ = confirm_site(mut link, site, c.features)?
     let want = inventory(mut link, Have { records: [c.id.clone()], trees: [], raw: [] })?
     let sum = known_digest(want.present, c.id)
     if sum == "" {

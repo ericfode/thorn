@@ -67,7 +67,7 @@ const unit = thorn.check({
 })
 export default {input, checks: [unit]}
 JS
-if [[ $(uname -s) == Linux ]]; then cpus=$(nproc); else cpus=$(getconf _NPROCESSORS_ONLN); fi
+cpus=$(available_cpus)
 expectation=serial
 if (( cpus >= 2 )); then expectation=overlap; fi
 # No Thorn in PATH, no HOME, and deliberately wrong CLI configuration.
@@ -80,7 +80,8 @@ printf 'started:%s '$pid'\n' hello dead bad launch >expected
 head -4 events | cmp - expected
 printf 'started:%s '$pid'\n' left right >expected
 sed -n '5,6p' events | sort | cmp - expected
-printf 'started:%s %s\n' loopback:hello "$pid" check-input "$pid" unit "$pid" unit "$pid" >expected
+printf 'started:%s %s\n' loopback:hello "$pid" loopback:check-input "$pid" loopback:unit "$pid" \
+  check-input "$pid" unit "$pid" unit "$pid" >expected
 tail -n +7 events | cmp - expected
 [[ $("$tmp/data/bin/hello") == hello ]]
 # Hosts reach the engine only through open().

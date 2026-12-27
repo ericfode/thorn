@@ -4,6 +4,7 @@ namespace embedding;
 // The pid identifies the coordinator that received each build event.
 layer Observe: thorn.Events needs { std.sys.Stdio, std.sys.Process } {
     fn emit(e: thorn.Progress) {
+        if e.phase is .PeerLog { std.sys.Stdio.eprintln("peer log: ${e.message}") }
         if e.phase is .Build {
             let subject = if e.peer == "" { e.subject.clone() } else { "${e.peer}:${e.subject}" }
             std.sys.Stdio.eprintln("started:$subject ${std.sys.Process.pid()}")
@@ -226,6 +227,18 @@ fn exercise_peer(base: str, program: str, target: thorn.Target) needs { thorn.Ma
     let env = client.environment(target)?
     defer { env.release() }
     require(env.build.reused == 1 && env.run(["hello"])?.stdout == "hello\n", "embedded peer output")?
+
+    let trusted = peer.clone()
+    trusted.allow_private = true
+    let tester = thorn.open(thorn.Options {
+        home: "$base/peer-client", registry: "$base/registry", cache: false,
+        peers: [trusted], prefer_peer: true,
+    })?
+    let checks = thorn.Target { recipe: "$base/checks.js" }
+    let cold = tester.test(checks, thorn.TestOptions {})?
+    require(cold.executed == 1 && cold.checks[0].output == "", "private check output hidden")?
+    let replay = tester.test(checks, thorn.TestOptions { logs: true })?
+    require(replay.reused == 1 && replay.checks[0].output == "check result\n", "embedded peer check replay")?
 
     // Pack from a fresh store using a read-only peer configuration.
     let cache = peer

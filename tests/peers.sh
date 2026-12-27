@@ -205,6 +205,7 @@ assert cache_status["name"] == "cache-peer" and cache_status["cache_only"], stat
 assert request_types(check_upload(stats, source_uploads=0, record_uploads=0, builds=0)) == ["hello", "hello"]
 assert request_types(check_upload(cache_stats, source_uploads=0, record_uploads=0, builds=0)) == ["hello"]
 for args in (("--help",), ("--json",), ("--peer", "loopback"), ("--max-jobs",), ("--max-jobs", "0"),
+             ("--fresh",), ("--logs",), ("--local-jobs", "0"), ("--local-jobs", "2", "--local-jobs", "1"),
              ("--max-jobs", "17"), ("--max-jobs", "0", "--max-jobs", "1"), ("--", "--cache-only")):
     response = subprocess.run([thorn, "serve", *args], cwd=project, env=environment("serve-options"),
                               input=b"", capture_output=True, timeout=10)

@@ -58,6 +58,7 @@ priv struct PeerLink {
     events: u64 = 0
     pending: bool = false
     busy: bool = false
+    check_job: bool = false
 }
 
 priv fn connect_peer(peer: Peer, signals: bool) -> PeerLink needs { Machine } fails { Problem } {
@@ -91,7 +92,7 @@ priv fn close_peer(move link: PeerLink) needs { Machine } {
 priv fn peer_io(name: str, message: str) -> Problem { fault(.Io, "peer $name: $message", "") }
 
 priv fn check_deadline(link: PeerLink) needs { Machine } fails { Problem } {
-    if std.tasks.scope_cancelled() || (link.signals && casket.requested(.PendingSignals)) {
+    if cancellation_requested(link.signals) {
         fail fault(.Cancelled, "peer ${link.name} cancelled", "")
     }
     if std.sys.Clock.now() >= link.deadline { fail peer_io(link.name, "request timed out") }

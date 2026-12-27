@@ -13,7 +13,7 @@ unset NO_COLOR THORN_REGISTRY THORN_VERBOSE
 hello_registry "$tmp/registry"
 export THORN_REGISTRY=$tmp/registry
 cd "$tmp"
-for cmd in search info registry sync rollback upgrade run shell versions install list uninstall plan build why lock update gc pack restore; do
+for cmd in search info registry sync rollback upgrade run shell versions install list uninstall plan build test why lock update gc pack restore; do
   "$cli" help "$cmd" > help
   "$cli" "$cmd" --help | cmp - help
   grep -Fq "thorn $cmd" help

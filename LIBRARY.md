@@ -79,7 +79,8 @@ let child = env.run(["hello"])?
   `Options.local_jobs` sets the shared budget for local and incoming peer
   builds and checks in one home, including calls from separate worktrees.
   Zero selects the available host CPUs, which also cap explicit values.
-  The CLI maps `THORN_LOCAL_JOBS` and `--local-jobs N` to this field.
+  The CLI accepts `THORN_LOCAL_JOBS` and `--local-jobs N` from 1 to 16.
+  The flag takes precedence. Leaving both unset selects zero in the API.
   `THORN_HOME` maps to `Options.home` for CLI callers. Cache hits, resolution
   and peer transfers consume no execution permits. Independent steps use
   spawned worker processes.
@@ -222,7 +223,8 @@ native steps too. A foreign `runsOn` requires a matching executor for a miss.
 `cores` bounds simultaneous jobs. The lower of the configured and advertised
 `max_jobs` limits a peer. Each limit must be between 1 and 16. Transfer events
 carry `peer`, `sent_bytes` and `received_bytes` for each binary payload.
-`PeerLog` carries a bounded log tail in `message`. An ambiguous disconnect
+`PeerLog` carries a bounded log tail for ordinary builds. Successful check
+output comes from the verified receipt when `logs: true`. An ambiguous disconnect
 triggers a check for a published result. Thorn never blindly resubmits it.
 
 The optional `PeerStatus.features` advertises `thorn-check-v1` for remote

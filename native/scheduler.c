@@ -22,6 +22,25 @@ uint64_t thorn_host_cpus(void) {
     return n > 0 ? (uint64_t)n : 1;
 }
 
+// The single-threaded CLI has converted a pending guard signal to Cancelled.
+// Consume it while blocked so restoring the mask cannot kill the CLI before
+// it cleans up the session and prints the error. Embedders own their signals.
+void thorn_acknowledge_cancel(void) {
+#if defined(THORN_CLI) && !defined(_WIN32)
+    sigset_t pending;
+    if (sigpending(&pending)) return;
+    const int guards[] = {SIGHUP, SIGINT, SIGTERM};
+    for (size_t i = 0; i < sizeof guards / sizeof *guards; i++) {
+        if (sigismember(&pending, guards[i]) != 1) continue;
+        sigset_t one;
+        sigemptyset(&one);
+        sigaddset(&one, guards[i]);
+        int received;
+        (void)sigwait(&one, &received);
+    }
+#endif
+}
+
 // One scheduling thread owns its handles. Never wait for an arbitrary child
 // or drain unrelated workers in an embedding host.
 struct thorn_worker {

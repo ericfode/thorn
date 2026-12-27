@@ -14,6 +14,7 @@ trap 'chmod -R u+w "$work"; rm -rf "$work"' EXIT
 
 python3 -I -u - "$work" "${THORN_BIN:-$PWD/thorn}" "$PWD/tests/peer-proxy.py" "$platform" <<'PY'
 from collections import Counter
+from glob import escape, iglob
 import hashlib
 import json
 import os
@@ -77,8 +78,10 @@ class Harness:
     def scan(self):
         # Scripts cannot finish before the harness observes their start. The
         # marker is in the sandbox's disposable output, outside the store.
+        # iglob tolerates intermediate directories vanishing during cleanup.
         for label in self.homes:
-            for marker in (home(label) / "tmp").glob("run-*/*/result.casket-*/outputs/output_out/started"):
+            root = escape(str(home(label) / "tmp"))
+            for marker in map(Path, iglob(f"{root}/run-*/*/result.casket-*/outputs/output_out/started")):
                 if marker in self.seen:
                     continue
                 try:
@@ -159,6 +162,9 @@ def prepare_worktrees():
     (main / "lint-fixture.tmp" / "rules").write_text("strict\n")
     (main / "peer-source").mkdir()
     (main / "peer-source" / "note").write_text("peer transcript\n")
+    # A single selector and selectors after -- must win over this directory.
+    (main / "unit").mkdir()
+    (main / "unit" / "project.js").write_text('export default thorn.check({name:"nested", script:"true"})\n')
 
     app = action("build", "app", r'''
         test ! -e .git
@@ -189,6 +195,12 @@ def prepare_worktrees():
     (registry / "failing").mkdir()
     (registry / "failing" / "default.js").write_text(f"export default {failing}\n")
     (registry / ".index" / "failing.json").write_text('{"versions":["1.0.0"],"fixed":true}')
+    for name in ("alpha", "beta"):
+        (registry / name).mkdir()
+        package = action("build", name, "true")
+        check = action("check", "unit", "exit 1")
+        (registry / name / "default.js").write_text(f"export default {{package: {package}, checks: [{check}]}}\n")
+        (registry / ".index" / f"{name}.json").write_text('{"versions":["1.0.0"],"fixed":true}')
     cancellable = action("check", "cancellable", 'printf "finished after release\\n"')
     (main / "cancel.js").write_text(f"export default {cancellable}\n")
     transcript = action("check", "transcript", 'printf "%s\\n" "$fixture_payload"')
@@ -200,12 +212,15 @@ def prepare_worktrees():
     remote = action("check", "peer-check", 'test ! -e ignored.tmp; cat note; echo peer-stderr >&2',
                     source={"path": "./peer-source", "exclude": ["*.tmp"]})
     (main / "peer.js").write_text(f"export default {remote}\n")
+    pair = [action("check", name, 'echo private-output') for name in ("left", "right")]
+    (main / "pair.js").write_text(f"export default [{', '.join(pair)}]\n")
 
     git("init", "-q", "-b", "main")
     git("add", ".")
     git("add", "-f", "lint-fixture.tmp/rules")
     git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture")
     git("worktree", "add", "-q", "--detach", str(linked), "HEAD")
+    (main / "peer-source" / "ignored.tmp").write_text("must not reach the peer\n")
     assert (main / ".git").is_dir() and (linked / ".git").is_file()
 
 
@@ -311,8 +326,15 @@ def selection_and_fresh(h):
     assert not list((home(label) / "store").glob("*-lint"))
     issue = json.loads(h.run(label, "test", "missing", "--json", codes=(1,)))
     assert issue["kind"] == "NotFound" and "missing" in issue["message"] and "unit, lint" in issue["message"], issue
+    issue = json.loads(h.run(label, "test", "./missing.js", "unit", "--json", codes=(1,)))
+    assert issue["kind"] == "NotFound" and "missing.js" in issue["message"] and "unknown check" not in issue["message"], issue
     tested(h.run(label, "test", "./project.js", "unit", "unit", "--json"), ("unit", True))
+    tested(h.run(label, "test", "--json", "--", "unit", "unit"), ("unit", True))
     tested(h.run(label, "test", "./main", "unit", "--json", cwd=work), ("unit", True))
+    tested(h.run(label, "test", "main", "unit", "--json", cwd=work), ("unit", True))
+    for flags in (("--no-peers", "--peer", "missing"), ("--prefer-peer", "--no-peers")):
+        issue = json.loads(h.run(label, "test", *flags, "--json", codes=(2,)))
+        assert issue["kind"] == "Usage" and "conflicts" in issue["message"], issue
     (work / "linked-directory").symlink_to(main, target_is_directory=True)
     tested(h.run(label, "test", "./linked-directory", "unit", "--local-jobs", "2", "--cores", "1", "--platform", platform,
                  "--no-peers", "--json", cwd=work), ("unit", True))
@@ -329,6 +351,10 @@ def selection_and_fresh(h):
     assert issue["kind"] == "Integrity" and "differs from the cached receipt" in issue["message"], issue
     warm = tested(h.run(label, *args), ("transcript", True), logs=["stable\n"])
     assert identities(warm) == identities([old])
+    # Both publications export a check named unit. Building them together
+    # selects the two packages without merging their check namespaces.
+    packages = json.loads(h.run(label, "build", "alpha", "beta", "--json", steps=["alpha", "beta"]))
+    assert [item["name"] for item in packages["roots"]] == ["alpha", "beta"], packages
     print("selection and fresh: explicit targets, selector errors, cached dependency, stable receipt and changed transcript rejection")
 
 
@@ -354,11 +380,9 @@ def failure_and_cancel(h):
     cancel = h.start(label, "test", "--json", "./cancel.js")
     h.wait("cancellable check reached its sandbox", [cancel], lambda: h.attempts - before == attempt)
     cancel.send_signal(signal.SIGINT)
-    raw, = h.finish([cancel], before, attempt, codes=(-signal.SIGINT, 130), release=False)
-    if cancel.returncode == 130:
-        assert json.loads(raw)["kind"] == "Cancelled", raw
-    else:
-        assert not raw, raw
+    raw, = h.finish([cancel], before, attempt, codes=(130,), release=False)
+    assert json.loads(raw)["kind"] == "Cancelled", raw
+    assert not list((home(label) / "tmp").iterdir())
     assert not list((home(label) / "store").iterdir())
     tested(h.run(label, "test", "--json", "--logs", "./cancel.js", steps=["cancellable"]),
            ("cancellable", False), logs=["finished after release\n"])
@@ -395,11 +419,11 @@ def artifact_change(h):
 
 
 def peer_checks(h):
-    def configure(label, server, private, *flags):
+    def configure(label, server, private, *flags, jobs=1):
         h.homes.add(server)
         stats = work / f"{label}.stats.json"
         peer = {
-            "name": "loopback", "platform": platform, "allow_private": private,
+            "name": "loopback", "platform": platform, "allow_private": private, "max_jobs": jobs,
             "process": {
                 "program": sys.executable,
                 "args": [str(proxy), "--stats", str(stats), "--", str(thorn), "serve", *flags],
@@ -427,6 +451,8 @@ def peer_checks(h):
     metrics = json.loads(measured)
     assert metrics["build_requests"] == 1 and metrics["uploaded_blob_bytes"]["put_source"] > 0, metrics
     assert metrics["downloaded_blob_bytes"]["get_record"] > 0, metrics
+    assert all(frame["type"] != "log" for frame in metrics["frames"]), metrics
+    assert not list((home("server") / "peer-trees").glob("*/ignored.tmp"))
 
     (linked / "peer-source" / "ignored.tmp").write_text("filtered on peer\n")
     warm = tested(h.run("client", *args, cwd=linked, config=allowed), ("peer-check", True), logs=[transcript])
@@ -446,6 +472,15 @@ def peer_checks(h):
         data = json.loads(h.run("client", "peers", *command, "--json", config=allowed))
         status = data if command[0] == "probe" else data[0]
         assert set(status["features"]) == features, data
+    pair, trace = configure("pair", "pair-server", True, "--max-jobs", "2", jobs=2)
+    before = h.attempts.copy()
+    call = h.start("pair-client", "test", "./pair.js", "--prefer-peer", "--cores", "1", "--json", config=pair)
+    expected = Counter({("pair-server", "left"): 1, ("pair-server", "right"): 1})
+    raw, = h.finish([call], before, expected)
+    tested(raw, ("left", False), ("right", False))
+    assert "private-output" not in h.stderr(call), h.stderr(call)
+    frames = [frame["type"] for frame in json.loads(trace.read_text())["frames"]]
+    assert [kind for kind in frames if kind in ("build", "built", "log")] == ["build", "built"] * 2, frames
     print("THP1: private denial sent zero requests, opted-in peer executed once, both local and peer cache hits replayed the receipt")
 
 

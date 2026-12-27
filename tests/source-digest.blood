@@ -85,6 +85,9 @@ priv fn test_source_recipe(base: str) needs { Machine } fails { Problem } {
         let message = try { let _ = engine.plan(target)?; "" } catch { err => err.message.clone() }
         require_source(message.contains("source.exclude"), "expected a source.exclude error for $invalid")?
     }
+    write_scratch(recipe, "export default thorn.check({name:'unit',inputs:[{path(){return 'literal'}}],script:'true'})")?
+    let bad_input = try { let _ = engine.plan(target)?; false } catch { err => err.message.contains("check inputs") }
+    require_source(bad_input, "a literal from path() silently omitted the check dependency")?
 }
 
 pub fn test_source_digest(base: str) needs { Machine } fails { Problem } {

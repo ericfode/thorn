@@ -28,7 +28,9 @@ JS
 first=$(THORN_CORES=2 "$cli" build cores.js --json)
 echo "$first" | jq -e '.built == 1 and .reused == 0' >/dev/null
 path=$(echo "$first" | jq -r '.roots[0].path')
-printf '%s\n' 2 -j2 2 2 2 >expected
+cpus=$(available_cpus)
+grant=$((cpus < 2 ? cpus : 2))
+printf '%s\n' "$grant" "-j$grant" "$grant" "$grant" "$grant" >expected
 cmp expected "$path/values"
 second=$(THORN_CORES=4 "$cli" build cores.js --json)
 echo "$second" | jq -e --arg path "$path" '.built == 0 and .reused == 1 and .roots[0].path == $path' >/dev/null
@@ -50,6 +52,7 @@ JS
 over=$(THORN_CORES=4 "$cli" build override.js --json)
 echo "$over" | jq -e '.built == 1' >/dev/null
 path=$(echo "$over" | jq -r '.roots[0].path')
-printf '%s\n' 4 -j1 4 4 4 >expected
+grant=$((cpus < 4 ? cpus : 4))
+printf '%s\n' "$grant" -j1 "$grant" "$grant" "$grant" >expected
 cmp expected "$path/values"
 echo 'cores passed'

@@ -23,11 +23,18 @@ priv struct StepState {
     since: u64 = 0
 }
 
+priv fn release_flight(mut state: StepState) needs { casket.Native } {
+    if state.flight >= 0 {
+        casket.close_fd(state.flight)
+        state.flight = -1
+    }
+}
+
 priv fn close_step(mut state: StepState) needs { Machine } {
     if state.worker >= 0 { Sys.cancel_worker(state.worker) }
     release_grant(state.grant)
     if state.record >= 0 { casket.close_fd(state.record) }
-    if state.flight >= 0 { casket.close_fd(state.flight) }
+    release_flight(mut state)
     state = StepState {}
 }
 
@@ -184,6 +191,9 @@ priv fn schedule_pass(cfg: Config, modules: Vec<str>, p: Plan, roots: Vec<u64>, 
     loop {
         cancelled(cfg.options)?
         let changed = poll_remote(cfg, p, plans, mut jobs, mut sites, mut built, mut states)?
+        // The invocation limits simultaneous jobs across all builders. Only
+        // local workers also consume grants from this home's CPU pool.
+        let jobs_left = cfg.options.cores - jobs.len()
         let free = budget
         for i in 0..states.len() {
             if states[i].worker < 0 { continue }
@@ -193,6 +203,7 @@ priv fn schedule_pass(cfg: Config, modules: Vec<str>, p: Plan, roots: Vec<u64>, 
                     changed = true
                 }
             }
+            if states[i].worker >= 0 { jobs_left -= 1 }
             free -= states[i].grant.slots.len()
         }
         // Scan the entire topological frontier before competing for CPUs.
@@ -237,11 +248,9 @@ priv fn schedule_pass(cfg: Config, modules: Vec<str>, p: Plan, roots: Vec<u64>, 
                     (sites.len() != 0 || (c.shareable && cfg.options.cache))
                 // Do not own a wide frontier of flights while those actions
                 // cannot start. A different coordinator may have free cores.
-                if queued >= free && !transfer && !foreign && !(cfg.options.prefer_peer && sites.len() > 0) {
-                    if states[i].flight >= 0 {
-                        casket.close_fd(states[i].flight)
-                        states[i].flight = -1
-                    }
+                let remote = foreign || (cfg.options.prefer_peer && sites.len() > 0)
+                if !transfer && (jobs_left == 0 || (!remote && (queued >= free || queued >= jobs_left))) {
+                    release_flight(mut states[i])
                     continue
                 }
                 if states[i].flight < 0 {
@@ -264,7 +273,11 @@ priv fn schedule_pass(cfg: Config, modules: Vec<str>, p: Plan, roots: Vec<u64>, 
                         continue
                     }
                 }
-                if cfg.options.prefer_peer || foreign {
+                if jobs_left == 0 {
+                    release_flight(mut states[i])
+                    continue
+                }
+                if remote {
                     if choose_site(cfg, sites, c, active, states[i].tried) is .Some { value: j } {
                         states[i].tried.push(j)
                         changed = true
@@ -278,6 +291,7 @@ priv fn schedule_pass(cfg: Config, modules: Vec<str>, p: Plan, roots: Vec<u64>, 
                         } else {
                             states[i].remote = true
                             active[j] += 1
+                            jobs_left -= 1
                         }
                         continue
                     }
@@ -287,9 +301,8 @@ priv fn schedule_pass(cfg: Config, modules: Vec<str>, p: Plan, roots: Vec<u64>, 
                     let kind: Fault = if cfg.options.offline { .Offline } else { .NotFound }
                     fail fault(kind, "${s.action.name}: no available ${s.action.runsOn} builder", "check peer capacity, fingerprint, privacy and network permissions")
                 }
-                if queued >= free {
-                    casket.close_fd(states[i].flight)
-                    states[i].flight = -1
+                if queued >= free || queued >= jobs_left {
+                    release_flight(mut states[i])
                     continue
                 }
                 native.push(i)
@@ -299,8 +312,11 @@ priv fn schedule_pass(cfg: Config, modules: Vec<str>, p: Plan, roots: Vec<u64>, 
         // Divide the caller's remaining budget across the ready local steps.
         // A lone action may take the whole budget, a partial grant never waits.
         for at in 0..native.len() {
-            if free == 0 { break }
             let i = native[at]
+            if free == 0 || jobs_left == 0 {
+                release_flight(mut states[i])
+                continue
+            }
             let left = native.len() - at
             let want = (free + left - 1) / left
             if plans[i] is .Some { value: c } {
@@ -318,6 +334,7 @@ priv fn schedule_pass(cfg: Config, modules: Vec<str>, p: Plan, roots: Vec<u64>, 
                     close_step(mut states[i])
                     changed = true
                 } else if states[i].worker >= 0 {
+                    jobs_left -= 1
                     free -= states[i].grant.slots.len()
                     changed = true
                 }

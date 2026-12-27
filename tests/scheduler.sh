@@ -4,6 +4,7 @@
 # still overlaps its sibling.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source tests/lib.sh
 thorn=$PWD/bin/thorn
 mkdir -p .cache
 tmp=$(mktemp -d "$PWD/.cache/scheduler.XXXXXXXX")
@@ -28,8 +29,8 @@ for i in 0 1 2; do
   cmp "${paths[i]}/time" "${paths[3]}/${key[i]}"
 done
 cd "${paths[3]}"
-awk 'NR==FNR {a[FNR]=$1; next} {b[FNR]=$1}
-     END {exit !(a[1]<b[2] && b[1]<a[2])}' a b
+awk -v cpus="$(available_cpus)" 'NR==FNR {a[FNR]=$1; next} {b[FNR]=$1}
+     END {exit ((a[1]<b[2] && b[1]<a[2]) != (cpus>=2))}' a b
 awk 'FNR==2 {end[NR]=$1} NR==5 {exit !($1>=end[2] || $1>=end[4])}' a b c
 cd "$tmp"
 THORN_CORES=1 "$thorn" build >serial
