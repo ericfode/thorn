@@ -1,259 +1,135 @@
 namespace thorn;
 
-// Compute a step's exact build identity from its action, source digest, shell,
-// toolchain, and direct inputs' build IDs. Every build key in a plan is known
-// upfront without building or consulting hint files.
-priv fn predicted(s: Step, p: Plan, ids: Vec<str>, source: str, shell: str) -> Option<Identity> needs { Machine } fails { Problem } {
-    let a = s.action
-    let inputs: Vec<Dependency> = []
-    for input in s.inputs {
-        if input.step >= ids.len() { return .None }
-        let dep_id = ids[input.step]
-        if dep_id == "" || !p.steps[input.step].action.outputs.contains(input.slot) { return .None }
-        inputs.push(Dependency { id: dep_id.clone(), slot: input.slot.clone() })
+// Prediction, cache lookup and execution share exactly one immutable input
+// description. In particular, never hash a live directory and upload a copy.
+priv struct Candidate { identity: Identity, key: str, id: str, work: str, shareable: bool }
+
+priv fn source_snapshot(cfg: Config, module: str, src: Source, work: str) -> str needs { Machine } fails { Problem } {
+    let path = ""
+    if src.git != "" { path = build_git(cfg, module, src.git)? }
+    else if src.local == "." { path = parent(module) }
+    else if src.local != "" {
+        if !src.local.starts_with("./") || !relative(src.local[2..src.local.len]) { fail problem("invalid source: ${src.local}") }
+        path = "${parent(module)}/${src.local[2..src.local.len]}"
+        if absolute(path)? != path { fail problem("noncanonical source: $path") }
     }
-    .Some { value: Identity {
-        policy: policy(), action: a.clone(), inputs, source: source.clone(),
-        shell: if a.script == "" { "" } else { shell.clone() },
-        toolchain: toolchain(a)?,
-    } }
+    if path == "" { return "" }
+    if !dir(path)? || work.starts_with("$path/") { fail problem("source must be a directory outside the workspace") }
+    mkdir(work)?
+    copy(path, "$work/src")?
+    digest("$work/src")?
 }
 
-// For a warm launch only, compute the root key from the plan.
-// Linux materialization creates a portable tree whenever it sees a store
-// reference; Darwin builds must be checked for one. Without one, only the
-// root's bytes are needed at runtime.
-priv fn local_launch(cfg: Config, p: Plan, mut built: Vec<Built>) -> bool needs { Machine } fails { Problem } {
-    if p.roots.len() != 1 { return false }
-    let root = p.roots[0]
-    if root >= p.steps.len() || p.steps[root].inputs.len() == 0 { return false }
-    let shell = digest("${cfg.root}/bin")?
-    let ids: Vec<str> = []
+priv fn predict(cfg: Config, modules: Vec<str>, p: Plan, needed: Vec<bool>, local: PeerBuilder, sites: Vec<Site>)
+    -> Vec<Option<Candidate>> needs { Machine } fails { Problem } {
+    let plans: Vec<Option<Candidate>> = []
     for i in 0..p.steps.len() {
-        let step = p.steps[i]
-        if step.action.source.local != "" || step.action.source.git != "" { return false }
-        let identity = predicted(step, p, ids, "", shell)? ?? { return false }
-        let key = sha(std.json.encode(identity))
-        let id = "$key-${step.action.name}"
-        if i == root {
-            let dest = "${cfg.home}/store/$id"
-            if !exists(dest)? || exists("$dest/portable")? || exists("$dest/runtime")? { return false }
-            let sum = try { verify(dest)? } catch { _ => return false }
-            if !std.os.linux() {
-                // Darwin outputs can name store packages directly; verify dependencies by falling back.
-                for slot in step.action.outputs {
-                    let store_dir = "${cfg.home}/store/"
-                    if host_reference(canonical(dest)?, slot, store_dir)? != "" { return false }
-                    if std.os.target_os() == 2u8 && host_reference(canonical(dest)?, slot, store_dir.replace("/", "\\"))? != "" { return false }
-                }
-            }
-            built[i] = Built {
-                dest: "$dest/files", digest: sum, outputs: step.action.outputs.clone(),
-                reused: true, shareable: false,
-            }
-            step_event(.Reuse, step, key, 0, 0)
-            return true
+        if !needed[i] { plans.push(.None); continue }
+        let s = p.steps[i]
+        let a = s.action
+        let module = modules[s.module]
+        let shareable = cfg.options.github_repo == "" && module.starts_with("${cfg.home}/recipes/") &&
+            a.source.local == "" && a.source.git == ""
+        let inputs: Vec<Dependency> = []
+        for edge in s.inputs {
+            let dep = plans[edge.step].clone() ?? fail problem("missing input step")
+            if !dep.identity.action.outputs.contains(edge.slot) { fail problem("unknown output '${edge.slot}' in ${dep.id}") }
+            if !dep.shareable { shareable = false }
+            inputs.push(Dependency { id: dep.id.clone(), slot: edge.slot.clone() })
         }
-        ids.push(id)
+        let work = "${cfg.tmp}/$i"
+        let source = source_snapshot(cfg, module, a.source, work)?
+        let builder = choose_builder(cfg, local, sites, a, shareable)?
+        let identity = make_identity(a, inputs, source, builder)?
+        let id = identity_id(identity)
+        plans.push(.Some { value: Candidate { identity, key: id[0..64].clone(), id, work, shareable } })
     }
-    false
+    plans
 }
 
-priv struct Candidate { identity: Identity, key: str, id: str }
+priv struct Hit { path: str, sum: str }
 
-priv fn candidate_index(plans: Vec<Option<Candidate>>, id: str) -> Option<u64> {
-    for i in 0..plans.len() {
-        if plans[i] is .Some { value } {
-            if value.id == id { return .Some { value: i } }
+priv fn lookup(cfg: Config, sites: Vec<Site>, c: Candidate) -> Option<Hit> needs { Machine } fails { Problem } {
+    let dest = "${cfg.home}/store/${c.id}"
+    if exists(dest)? {
+        let sum = try { verify(dest)? } catch {
+            Problem { message, .. } => {
+                notice(.Warning, c.identity.action.name, "rebuilding: $message")
+                discard(cfg, dest)?
+                ""
+            },
         }
+        if sum != "" { return .Some { value: Hit { path: dest, sum } } }
+    }
+    if cfg.options.offline { return .None }
+    if sites.len() != 0 {
+        let sum = fetch_peer(cfg, sites, c)?
+        if sum != "" { return .Some { value: Hit { path: "${peer_stage(cfg, c)}/record", sum } } }
+    }
+    if c.shareable && cfg.options.cache && c.identity.action.archives.len() == 0 {
+        let sum = fetch_global(cfg, dest, c.key, c.identity)?
+        if sum != "" { return .Some { value: Hit { path: "${cfg.tmp}/global-${c.key}/record", sum } } }
     }
     .None
 }
 
-// Make one cached step and its runtime closure present without touching its
-// build-only inputs. Fetched records stay unpublished until the whole root
-// succeeds so a missed runtime dependency can fall back to a normal build.
+// Verify network pins in the coordinator before publishing downloaded bytes.
+priv fn accept_hit(cfg: Config, s: Step, c: Candidate, hit: Hit, reused: bool) -> Built needs { Machine } fails { Problem } {
+    let result = finish_step(cfg, s, c, hit.sum, reused)?
+    let dest = parent(result.dest)
+    if hit.path != dest {
+        if exists(dest)? {
+            if verify(dest)? != hit.sum { fail fault(.Integrity, "conflicting record ${c.id}", "") }
+        } else { publish(hit.path, dest)? }
+        if reused { step_event(.Restored, s, c.key, 0, 0) }
+    } else { step_event(.Reuse, s, c.key, 0, 0) }
+    result
+}
+
+// Stage the runtime closure first. A miss leaves verified downloads available
+// to the normal ready-step path, without publishing an incomplete closure.
 priv fn cached_step(
-    cfg: Config, p: Plan, plans: Vec<Option<Candidate>>, i: u64,
-    mut state: Vec<u8>, mut sums: Vec<str>, mut fetched: Vec<bool>, mut order: Vec<u64>,
+    cfg: Config, sites: Vec<Site>, p: Plan, plans: Vec<Option<Candidate>>, i: u64,
+    built: Vec<Built>, mut staged: Vec<Option<Hit>>, mut order: Vec<u64>,
 ) -> bool needs { Machine } fails { Problem } {
-    if state[i] == 2 { return true }
-    if state[i] == 1 { return false }
+    if built[i].dest != "" || staged[i] is .Some { .. } { return true }
     let c = plans[i].clone() ?? { return false }
-    let step = p.steps[i]
-    let dest = "${cfg.home}/store/${c.id}"
-    let record = ""
-    let sum = ""
-    if exists(dest)? {
-        let got = try { verify(dest)? } catch { _ => "" }
-        if got == "" { return false }
-        record = dest.clone()
-        sum = got
-    } else {
-        if cfg.options.offline || !cfg.options.cache { return false }
-        sum = fetch_global(cfg, dest, c.key.clone(), c.identity.clone())?
-        if sum == "" { return false }
-        record = "${cfg.tmp}/global-${c.key}/record"
-        fetched[i] = true
-    }
-    state[i] = 1
-    let refs = record_references(record, step.action.outputs.clone(), c.id.clone())?
-    for dep in refs {
-        let next = candidate_index(plans, dep) ?? { state[i] = 0; return false }
-        if !cached_step(cfg, p, plans, next, mut state, mut sums, mut fetched, mut order)? {
-            state[i] = 0
-            return false
+    let hit = lookup(cfg, sites, c)? ?? { return false }
+    // Preserve the native launch shortcut for a verified, self-contained
+    // Darwin/Windows root. Exports still include every declared input.
+    let standalone = cfg.launch && cfg.options.peers.len() == 0 && p.roots.len() == 1 && p.roots[0] == i &&
+        !linux_format(c.identity.action.runsOn) && hit.path == "${cfg.home}/store/${c.id}" &&
+        store_leak(hit.path, c.identity.action)? == ""
+    let refs: Vec<str> = if standalone { [] } else { canonical_references(hit.path, c.identity, c.id)? }
+    for id in refs {
+        let found = false
+        for j in 0..c.identity.inputs.len() {
+            if c.identity.inputs[j].id != id { continue }
+            let next = p.steps[i].inputs[j].step
+            if !cached_step(cfg, sites, p, plans, next, built, mut staged, mut order)? { return false }
+            found = true
+            break
         }
+        if !found { fail fault(.Integrity, "undeclared runtime dependency: $id", "") }
     }
-    state[i] = 2
-    sums[i] = sum.clone()
+    staged[i] = .Some { value: hit }
     order.push(i)
     true
 }
 
-priv fn restore_root(cfg: Config, p: Plan, plans: Vec<Option<Candidate>>, root: u64, mut built: Vec<Built>) -> bool needs { Machine } fails { Problem } {
-    let state: Vec<u8> = []
-    let sums: Vec<str> = []
-    let fetched: Vec<bool> = []
-    for i in 0..p.steps.len() {
-        state.push(if built[i].dest != "" { 2u8 } else { 0u8 })
-        sums.push(if built[i].dest != "" { built[i].digest.clone() } else { "" })
-        fetched.push(false)
-    }
-    let order: Vec<u64> = []
-    if !cached_step(cfg, p, plans, root, mut state, mut sums, mut fetched, mut order)? { return false }
-    for i in order {
-        let c = plans[i].clone() ?? { continue }
-        let step = p.steps[i]
-        let dest = "${cfg.home}/store/${c.id}"
-        if fetched[i] {
-            publish("${cfg.tmp}/global-${c.key}/record", dest)?
-            step_event(.Restored, step, c.key, 0, 0)
-        } else {
-            step_event(.Reuse, step, c.key, 0, 0)
-        }
-        built[i] = Built {
-            dest: "$dest/files", digest: sums[i].clone(), outputs: step.action.outputs.clone(),
-            reused: true, shareable: true,
-        }
-    }
-    true
-}
-
-priv fn source_snapshot(cfg: Config, modules: Vec<str>, s: Step) -> Option<str> needs { Machine } {
-    let src = s.action.source
-    if src.git != "" { return .None }
-    if src.local == "" { return .Some { value: "" } }
-    let path = ""
-    if src.local == "." { path = parent(modules[s.module]) }
-    else {
-        if !src.local.starts_with("./") || !relative(src.local[2..src.local.len]) { return .None }
-        path = "${parent(modules[s.module])}/${src.local[2..src.local.len]}"
-        let canonical = try { absolute(path)? } catch { _ => return .None }
-        if canonical != path { return .None }
-    }
-    let sum = try { digest(path)? } catch { _ => return .None }
-    .Some { value: sum }
-}
-
-// Verify a record and the runtime records it references, returning its digest.
-priv fn record_present(store: str, path: str, id: str, depth: u64) -> Option<str> needs { Machine } {
-    if depth > 64 || !(exists(path) ?? false) { return .None }
-    let sum = try { verify(path)? } catch { _ => return .None }
-    let identity = try { load_identity(path)? } catch { _ => return .None }
-    let refs = try { record_references(path, identity.action.outputs.clone(), id)? } catch { _ => return .None }
-    for dep in refs {
-        let found = false
-        for input in identity.inputs { if input.id == dep { found = true } }
-        if !found { return .None }
-        let _ = record_present(store, "$store/$dep", dep.clone(), depth + 1) ?? { return .None }
-    }
-    .Some { value: sum }
-}
-
-priv fn mark_local(cfg: Config, modules: Vec<str>, p: Plan, store: str, step_index: u64, record_id: str, sum: str, mut built: Vec<Built>, depth: u64) needs { Machine } fails { Problem } {
-    if depth > 64 || step_index >= p.steps.len() || built[step_index].dest != "" { return }
-    let step = p.steps[step_index]
-    let identity = try { load_identity("$store/$record_id")? } catch { _ => return }
-    let refs = try { record_references("$store/$record_id", step.action.outputs.clone(), record_id.clone())? } catch { _ => return }
-    for ref in refs {
-        let k: u64 = 0
-        let found = false
-        for i in 0..identity.inputs.len() {
-            if identity.inputs[i].id == ref { k = i; found = true }
-        }
-        if !found || k >= step.inputs.len() { continue }
-        let next = step.inputs[k].step
-        if built[next].dest != "" { continue }
-        let dep_sum = try { verify("$store/$ref")? } catch { _ => continue }
-        mark_local(cfg, modules, p, store, next, ref.clone(), dep_sum.clone(), mut built, depth + 1)?
-    }
-    built[step_index] = Built {
-        dest: "$store/$record_id/files", digest: sum.clone(), outputs: step.action.outputs.clone(),
-        reused: true, shareable: modules[step.module].starts_with("${cfg.home}/recipes/"),
-    }
-    step_event(.Reuse, step, record_id[0..64].clone(), 0, 0)
-}
-
-// Restore a root already present in the local store, cutting its build-only
-// edges. Every step key (without a git source) is known directly from the plan.
-priv fn local_roots(cfg: Config, modules: Vec<str>, p: Plan, mut built: Vec<Built>) needs { Machine } fails { Problem } {
-    if !std.os.linux() || cfg.full { return }
-    let store = "${cfg.home}/store"
-    let shell = digest("${cfg.root}/bin")?
-    let ids: Vec<str> = []
-    for i in 0..p.steps.len() {
-        let step = p.steps[i]
-        let source = source_snapshot(cfg, modules, step) ?? { ids.push(""); continue }
-        let identity = predicted(step, p, ids, source, shell)? ?? { ids.push(""); continue }
-        ids.push("${sha(std.json.encode(identity))}-${step.action.name}")
-    }
+priv fn cached_roots(cfg: Config, sites: Vec<Site>, p: Plan, plans: Vec<Option<Candidate>>, mut built: Vec<Built>)
+    needs { Machine } fails { Problem } {
+    if cfg.full { return }
     for root in p.roots {
-        if root >= p.steps.len() || built[root].dest != "" { continue }
-        let step = p.steps[root]
-        if step.inputs.len() == 0 || step.action.archives.len() != 0 { continue }
-        let id = ids[root]
-        if id == "" { continue }
-        let dest = "$store/$id"
-        if !dir(dest)? { continue }
-        let sum = record_present(store, dest, id.clone(), 0) ?? { continue }
-        mark_local(cfg, modules, p, store, root, id, sum, mut built, 0)?
-    }
-}
-
-priv fn cached_roots(cfg: Config, modules: Vec<str>, p: Plan, mut built: Vec<Built>) needs { Machine } fails { Problem } {
-    if cfg.full || cfg.options.github_repo != "" || cfg.options.offline || !cfg.options.cache { return }
-    let shell = digest("${cfg.root}/bin")?
-    let plans: Vec<Option<Candidate>> = []
-    let ids: Vec<str> = []
-    let shareable: Vec<bool> = []
-    for i in 0..p.steps.len() {
-        let s = p.steps[i]
-        let a = s.action
-        let ok = modules[s.module].starts_with("${cfg.home}/recipes/") && a.source.local == "" && a.source.git == ""
-        for input in s.inputs {
-            if input.step >= i || !shareable[input.step] { ok = false }
+        if built[root].dest != "" || (p.steps[root].inputs.len() == 0 && cfg.options.peers.len() == 0) { continue }
+        let staged: Vec<Option<Hit>> = []
+        for _ in 0..p.steps.len() { staged.push(.None) }
+        let order: Vec<u64> = []
+        if !cached_step(cfg, sites, p, plans, root, built, mut staged, mut order)? { continue }
+        for i in order {
+            let c = plans[i].clone() ?? fail problem("missing cached step")
+            let hit = staged[i].clone() ?? fail problem("missing cached record")
+            built[i] = accept_hit(cfg, p.steps[i], c, hit, true)?
         }
-        shareable.push(ok)
-        if !ok {
-            ids.push("")
-            plans.push(.None)
-            continue
-        }
-        let identity = predicted(s, p, ids, "", shell)? ?? {
-            ids.push("")
-            plans.push(.None)
-            continue
-        }
-        let key = sha(std.json.encode(identity))
-        let id = "$key-${a.name}"
-        ids.push(id.clone())
-        plans.push(.Some { value: Candidate { identity, key, id } })
-    }
-    for root in p.roots {
-        if root >= p.steps.len() || built[root].dest != "" { continue }
-        let step = p.steps[root]
-        if step.inputs.len() == 0 || step.action.archives.len() != 0 { continue }
-        let _ = restore_root(cfg, p, plans.clone(), root, mut built)?
     }
 }

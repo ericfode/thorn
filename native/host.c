@@ -909,6 +909,17 @@ int thorn_capture(const char *base) {
     const char *name = strrchr(base, '/');
     if (!name || strncmp(name, "/result.casket-", 15) || name - base > PATH_MAX - 12)
         return fail("invalid capture path: %s", base);
+    // A recipe cannot inherit the host's input (in particular, THP1 frames).
+    // This runs in the fresh helper, never in the embedding process.
+    int in = open("/dev/null", O_RDONLY);
+    if (in < 0)
+        return fail("opening /dev/null: %s", strerror(errno));
+    if (in != STDIN_FILENO) {
+        int rc = dup2(in, STDIN_FILENO), saved = errno;
+        close(in);
+        if (rc < 0)
+            return fail("isolating build input: %s", strerror(saved));
+    }
     snprintf(path, sizeof path, "%.*s/build.log", (int)(name - base), base);
 #ifdef __APPLE__
     // The runner creates the log so the sandbox can let tools stat their output.

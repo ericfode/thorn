@@ -1,7 +1,7 @@
 namespace thorn;
 
 @derive(std.Json)
-priv struct Built { dest: str, outputs: Vec<str>, digest: str, reused: bool, shareable: bool, @std.Json(omit_empty: true) fetch: str = "" }
+priv struct Built { dest: str, outputs: Vec<str>, digest: str, reused: bool, @std.Json(omit_empty: true) fetch: str = "" }
 
 priv fn reference(b: Built, slot: str) -> str fails { Problem } {
     for output in b.outputs {
@@ -21,133 +21,101 @@ priv fn assemble(a: Action, refs: Vec<str>, result: str) needs { Machine } fails
     }
 }
 
-priv fn build_step(cfg: Config, modules: Vec<str>, s: Step, built: Vec<Built>, index: u64) -> Built needs { Machine } fails { Problem } {
-    let a = s.action
-    let work = "${cfg.tmp}/$index"
-    mkdir(work)?
-    let refs: Vec<str> = []
-    let inputs: Vec<Dependency> = []
-    let shareable = modules[s.module].starts_with("${cfg.home}/recipes/") && a.source.local == "" && a.source.git == ""
-    for input in s.inputs {
-        if input.step >= index { fail problem("invalid build graph") }
-        let b = built[input.step]
-        if !b.shareable { shareable = false }
-        let path = parent(parent(reference(b, input.slot)?))
-        refs.push("${canonical(path)?}/${input.slot}")
-        inputs.push(Dependency { id: leaf(path), slot: input.slot.clone() })
-    }
+// A caller supplies only already resolved slots and a staged source snapshot.
+// Both native scheduling and THP1 execute this primitive under a record lock.
+priv fn execute_action(cfg: Config, s: Step, identity: Identity, refs: Vec<str>, work: str) -> str needs { Machine } fails { Problem } {
+    let a = identity.action
+    if a.runsOn != host_platform()? { fail problem("${a.name}: no ${a.runsOn} builder available") }
     let src = a.source
-    let path = ""
-    if src.git != "" { path = build_git(cfg, modules[s.module], src.git)? }
-    else if src.local == "." { path = parent(modules[s.module]) }
-    else if src.local != "" {
-        if !src.local.starts_with("./") || !relative(src.local[2..src.local.len]) { fail problem("invalid source: ${src.local}") }
-        path = "${parent(modules[s.module])}/${src.local[2..src.local.len]}"
-        if absolute(path)? != path { fail problem("noncanonical source: $path") }
-    }
-    let source = ""
-    if path != "" {
-        if !dir(path)? || work.starts_with("$path/") { fail problem("source must be a directory outside the workspace") }
-        copy(path, "$work/src")?
-        source = digest("$work/src")?
-    }
-    let shell = if a.script != "" { digest("${cfg.root}/bin")? } else { "" }
-    let identity = Identity { policy: policy(), action: a.clone(), inputs, source, shell, toolchain: toolchain(a)? }
-    let key = sha(std.json.encode(identity))
-    let dest = "${cfg.home}/store/$key-${a.name}"
-    let sum = ""
-    let fd = step_lock("${cfg.tmp}/store-$key")?
-    defer { casket.close_fd(fd) }
-    // A damaged or half-written record is a miss, not a permanent failure.
-    if exists(dest)? {
-        sum = try { verify(dest)? } catch {
-            Problem { message, .. } => {
-                notice(.Warning, a.name, "rebuilding: $message")
-                discard(cfg, dest)?
-                ""
-            },
+    let id = identity_id(identity)
+    let key = id[0..64]
+    let dest = "${cfg.home}/store/$id"
+    if a.archives.len() > 0 { step_event(.Unpack, s, "", 0, 0) }
+    else if a.files.len() > 0 { step_event(.Compose, s, "", 0, 0) }
+    let result = "$work/result"
+    if a.files.len() != 0 { assemble(a, refs, result)? }
+    else if a.archives.len() != 0 {
+        for ar in a.archives { unpack(fetch(cfg, ar.url, ar.sha256)?, "$result/out", archive_layout(ar.prefix))? }
+        for link in a.links {
+            let dst = "$result/out/${link.name}"
+            // Archive members can be links. Never follow one while adding
+            // layout entries outside libarchive's protected extraction.
+            let base = "$result/out"
+            for part in parent(link.name).split("/") {
+                if part == "." { continue }
+                base = "$base/$part"
+                if kind(base)? == std.sys.FileKind.Symlink { fail problem("archive link parent is a symlink: $base") }
+            }
+            if kind(dst)? != std.sys.FileKind.Other { fail problem("archive link conflicts with $dst") }
+            if std.os.target_os() == 2u8 {
+                // Casket rejects reparse points inside Windows build inputs,
+                // and file symlinks require Developer Mode.
+                let root = absolute("$result/out")?
+                let target = absolute("${parent(dst)}/${link.value.text}")?
+                if target != root && !target.starts_with("$root/") { fail problem("archive link escapes output: ${link.name}") }
+                mkdir(parent(dst))?
+                copy(target, dst)?
+            } else {
+                link_to(link.value.text, dst)?
+            }
         }
-    }
-    let reused = sum != ""
-    if reused {
-        step_event(.Reuse, s, key, 0, 0)
-    } else if shareable && !cfg.options.offline && cfg.options.cache && cfg.options.github_repo == "" && a.archives.len() == 0 {
-        sum = global_restore(cfg, dest, key, identity)?
-        if sum != "" {
-            reused = true
-            step_event(.Restored, s, key, 0, 0)
+    } else {
+        if a.network != "" && cfg.options.offline {
+            fail fault(.Offline, "offline: ${step_label(s)} fetches from the network", "unset THORN_OFFLINE to allow downloads")
         }
-    }
-    if !reused {
-        if a.archives.len() > 0 { step_event(.Unpack, s, "", 0, 0) }
-        else if a.files.len() > 0 { step_event(.Compose, s, "", 0, 0) }
-        let result = "$work/result"
-        if a.files.len() != 0 { assemble(a, refs, result)? }
-        else if a.archives.len() != 0 {
-            for ar in a.archives { unpack(fetch(cfg, ar.url, ar.sha256)?, "$result/out", archive_layout(ar.prefix))? }
-            for link in a.links {
-                let dst = "$result/out/${link.name}"
-                if std.os.target_os() == 2u8 {
-                    // Casket rejects reparse points inside Windows build inputs,
-                    // and file symlinks require Developer Mode.
-                    let root = absolute("$result/out")?
-                    let target = absolute("${parent(dst)}/${link.value.text}")?
-                    if target != root && !target.starts_with("$root/") { fail problem("archive link escapes output: ${link.name}") }
-                    mkdir(parent(dst))?
-                    copy(target, dst)?
-                } else {
-                    link_to(link.value.text, dst)?
+        mkdir("$work/src")?
+        if src.url != "" { stage_source(cfg, src, "$work/src")? }
+        let action = job(cfg, a, work, refs, "${store_prefix()}/$key-${a.name}/files", "$work/src")?
+        step_event(.Build, s, "", 0, 0)
+        sandbox(cfg, action, work)?
+        for slot in a.outputs { move_scratch("$result/output_$slot", "$result/$slot")? }
+        wire_libraries(a, refs, result)?
+        audit_libraries(a, refs, result)?
+        // Darwin's $out is Casket's staging path, removed after the build.
+        // Sources and object files may stay mentioned, as in debug maps.
+        if !std.os.linux() {
+            for slot in a.outputs {
+                let leak = host_reference(result, slot, "/outputs/output_")?
+                if std.os.target_os() == 2u8 && leak == "" { leak = host_reference(result, slot, "\\roots\\output_")? }
+                if leak == "" && std.os.target_os() == 2u8 { leak = host_reference(result, slot, "/roots/output_")? }
+                if leak != "" {
+                    let where = if std.os.target_os() == 2u8 { "Windows" } else { "Darwin" }
+                    fail problem("$leak embeds its temporary output path; $where outputs must not record their install prefix")
                 }
-            }
-        } else {
-            if a.runsOn != host_platform()? { fail problem("${a.name}: no ${a.runsOn} builder available") }
-            if a.network != "" && cfg.options.offline {
-                fail fault(.Offline, "offline: ${step_label(s)} fetches from the network", "unset THORN_OFFLINE to allow downloads")
-            }
-            mkdir("$work/src")?
-            if src.url != "" { stage_source(cfg, src, "$work/src")? }
-            let action = job(cfg, a, work, refs, "${store_prefix()}/$key-${a.name}/files", "$work/src")?
-            step_event(.Build, s, "", 0, 0)
-            sandbox(cfg, action, work)?
-            for slot in a.outputs { move_scratch("$result/output_$slot", "$result/$slot")? }
-            wire_libraries(a, refs, result)?
-            audit_libraries(a, refs, result)?
-            // Darwin's $out is Casket's staging path, removed after the build.
-            // Sources and object files may stay mentioned, as in debug maps.
-            if !std.os.linux() {
-                for slot in a.outputs {
-                    let leak = host_reference(result, slot, "/outputs/output_")?
-                    if std.os.target_os() == 2u8 && leak == "" { leak = host_reference(result, slot, "\\roots\\output_")? }
-                    if leak == "" && std.os.target_os() == 2u8 { leak = host_reference(result, slot, "/roots/output_")? }
-                    if leak != "" {
+                if a.deps.len() != 0 {
+                    let dep_leak = host_reference(result, slot, "$work/deps")?
+                    if std.os.target_os() == 2u8 && dep_leak == "" { dep_leak = host_reference(result, slot, "\\roots\\deps")? }
+                    if dep_leak == "" && std.os.target_os() == 2u8 { dep_leak = host_reference(result, slot, "/roots/deps")? }
+                    if dep_leak != "" {
                         let where = if std.os.target_os() == 2u8 { "Windows" } else { "Darwin" }
-                        fail problem("$leak embeds its temporary output path; $where outputs must not record their install prefix")
-                    }
-                    if a.deps.len() != 0 {
-                        let dep_leak = host_reference(result, slot, "$work/deps")?
-                        if std.os.target_os() == 2u8 && dep_leak == "" { dep_leak = host_reference(result, slot, "\\roots\\deps")? }
-                        if dep_leak == "" && std.os.target_os() == 2u8 { dep_leak = host_reference(result, slot, "/roots/deps")? }
-                        if dep_leak != "" {
-                            let where = if std.os.target_os() == 2u8 { "Windows" } else { "Darwin" }
-                            fail problem("$dep_leak embeds the temporary deps prefix path; $where outputs must not record build input paths")
-                        }
+                        fail problem("$dep_leak embeds the temporary deps prefix path; $where outputs must not record build input paths")
                     }
                 }
             }
         }
-        let record = "$work/record"
-        mkdir(record)?
-        move_scratch(result, "$record/files")?
-        write("$record/identity.json", std.json.encode(identity))?
-        sum = materialize(record, "${cfg.home}/store", a.outputs, leaf(dest))?
-        publish(record, dest)?
     }
-    let fetch = ""
-    if a.network != "" {
-        fetch = fetch_key(s, identity.source)
-        check_fetch(cfg, s, fetch, sum)?
+    let record = "$work/record"
+    mkdir(record)?
+    move_scratch(result, "$record/files")?
+    write("$record/identity.json", std.json.encode(identity))?
+    let sum = materialize(record, "${cfg.home}/store", a.outputs, leaf(dest), identity)?
+    publish(record, dest)?
+    sum
+}
+
+priv fn build_step(cfg: Config, s: Step, c: Candidate, built: Vec<Built>) -> Built needs { Machine } fails { Problem } {
+    let fd = step_lock("${cfg.tmp}/store-${c.key}")?
+    defer { casket.close_fd(fd) }
+    let dest = "${cfg.home}/store/${c.id}"
+    if exists(dest)? { return finish_step(cfg, s, c, verify(dest)?, true)? }
+    let refs: Vec<str> = []
+    for input in s.inputs {
+        let path = parent(parent(reference(built[input.step], input.slot)?))
+        refs.push("${canonical(path)?}/${input.slot}")
     }
-    Built { dest: "$dest/files", outputs: a.outputs.clone(), digest: sum, reused, shareable, fetch }
+    mkdir(c.work)?
+    let sum = execute_action(cfg, s, c.identity, refs, c.work)?
+    finish_step(cfg, s, c, sum, false)?
 }
 
 priv fn root_paths(build: Build) -> Vec<str> {

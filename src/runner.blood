@@ -21,12 +21,12 @@ priv fn clt() -> str { "/Library/Developer/CommandLineTools" }
 
 /// Identifies the CLT and SDK a step builds with, for its build key. Empty on
 /// Linux and for steps without a script, so their keys stay the same.
-priv fn toolchain(a: Action) -> str needs { Machine } fails { Problem } {
-    if !(std.os.target() is .MacOs) || a.script == "" { return "" }
+priv fn local_toolchain() -> str needs { Machine } fails { Problem } {
+    if !(std.os.target() is .MacOs) { return "" }
     let root = clt()
     let hint = "install the Command Line Tools: xcode-select --install"
     if !exists("$root/usr/bin/clang")? || !exists("$root/SDKs/MacOSX.sdk")? {
-        fail fault(.Other, "${a.name} needs Apple's Command Line Tools in $root", hint)
+        fail fault(.Other, "missing Apple's Command Line Tools in $root", hint)
     }
     // The package's bill of materials lists every file with its checksum, so it
     // changes with the compiler but not when the same version is reinstalled.
@@ -141,6 +141,7 @@ priv fn resolve_arg(arg: Arg, roots: Vec<str>) -> casket.Value fails { Problem }
 }
 
 priv fn job(cfg: Config, a: Action, work: str, refs: Vec<str>, dest: str, src: str) -> casket.Action needs { Machine } fails { Problem } {
+    if a.runsOn != host_platform()? { fail problem("wrong sandbox host for ${a.name}") }
     if std.os.target_os() == 2u8 {
         windows_job(cfg, a, work, refs, dest, src)?
     } else {

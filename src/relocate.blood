@@ -15,10 +15,28 @@ priv fn canonical(path: str) -> str needs { std.sys.Fs } fails { Problem } {
     if dir("$path/portable")? { "$path/portable" } else { "$path/files" }
 }
 
+// A Linux builder emits canonical namespace references even when it builds a
+// different ABI. The receiving host determines only whether to relocate them.
+priv fn linux_format(builder: str) -> bool { builder.starts_with("linux-") }
+
+priv fn canonical_only(identity: Identity) -> bool needs { std.sys.Env } fails { Problem } {
+    let host = host_platform()?
+    identity.action.runsOn != host || identity.action.platform != host
+}
+
+priv fn check_output_tree(base: str, outputs: Vec<str>) needs { std.sys.Fs } fails { Problem } {
+    if !dir(base)? { fail problem("invalid output tree: $base") }
+    let entries = names(base)?
+    if entries.len() != outputs.len() { fail problem("invalid output tree: $base") }
+    for slot in outputs {
+        // Exact spelling matters on case-insensitive filesystems.
+        if !entries.contains(slot) || !dir("$base/$slot")? { fail problem("missing output $slot in $base") }
+    }
+}
+
 priv fn store_id(s: str) -> bool {
-    if s.len < 66 { return false }
-    if !valid_hash(s[0..64]) || s.byte(64) != '-' || !word(s[65..s.len]) { return false }
-    true
+    // Validate the ASCII separator before slicing an untrusted UTF-8 ID.
+    s.len >= 66 && s.byte(64) == '-' && valid_hash(s[0..64]) && word(s[65..s.len])
 }
 
 priv fn add_ref(mut refs: Vec<str>, id: str) {
@@ -38,8 +56,7 @@ priv fn prefix_refs(text: str, prefix: str, own: str, mut refs: Vec<str>) {
 }
 
 // Relative escaping links store a sibling record ID without the prefix.
-priv fn relative_refs(rel: str, target: str, own: str, mut refs: Vec<str>) {
-    if target.starts_with("/") { return }
+priv fn relative_refs(target: str, own: str, mut refs: Vec<str>) {
     let parts = target.split("/")
     for i in 0..parts.len() {
         let id = parts[i]
@@ -69,8 +86,15 @@ priv fn file_refs(path: str, prefix: str, own: str, mut refs: Vec<str>) -> bool 
             if at == n { break }
             found = true
             let begin = at + prefix.len
-            let end = std.bytes.find_byte(buf.view_of(), begin, n, 47u8)
-            if end < n && end > begin {
+            let end = begin
+            while end < n && end - begin < 130 {
+                let ch = buf.byte(end)
+                if !std.text.is_ascii_alnum(ch) && ch != '-' && ch != '_' { break }
+                end += 1
+            }
+            // A partial ID at a chunk boundary will be read in full on the
+            // next iteration. End-of-file or a NUL may also terminate an ID.
+            if (end < n || n < 65536) && end > begin {
                 let id = std.text.from_utf8_slice(buf.view_of()[begin..end]) ?? ""
                 if id != own { add_ref(mut refs, id) }
             }
@@ -114,24 +138,26 @@ priv fn escapes(rel: str, target: str) -> bool {
 
 // Collect paths, not contents: most packages need no second tree. Never follow
 // output links, including when replacing a link to a different package.
-priv fn scan_tree(base: str, rel: str, own: str, mut paths: Vec<str>, mut refs: Vec<str>, mut external: bool) needs { Machine } fails { Problem } {
+priv fn scan_tree(base: str, rel: str, own: str, linux: bool, mut paths: Vec<str>, mut refs: Vec<str>, mut external: bool) needs { Machine } fails { Problem } {
     let prefix = "${store_prefix()}/"
     for name in names("$base/$rel")? {
         let child = "$rel/$name"
         let path = "$base/$child"
         match kind(path)? {
-            std.sys.FileKind.Dir => scan_tree(base, child, own.clone(), mut paths, mut refs, mut external)?,
+            std.sys.FileKind.Dir => scan_tree(base, child, own.clone(), linux, mut paths, mut refs, mut external)?,
             std.sys.FileKind.Symlink => {
                 let target = normalize_link(std.sys.Fs.read_link(path) ?? fail problem("cannot read link: $path"))
                 if target.contains(prefix) {
                     paths.push(child.clone())
                     prefix_refs(target, prefix, own, mut refs)
                 }
-                if !target.starts_with("/") { relative_refs(child, target, own, mut refs) }
-                if escapes(child, target) { external = true }
+                if escapes(child, target) {
+                    relative_refs(target, own, mut refs)
+                    external = true
+                }
             },
             std.sys.FileKind.File => {
-                if file_refs(path, prefix, own, mut refs) ?? fail problem("cannot scan $path") {
+                if linux && (file_refs(path, prefix, own, mut refs) ?? fail problem("cannot scan $path")) {
                     paths.push(child.clone())
                 }
             },
@@ -140,16 +166,15 @@ priv fn scan_tree(base: str, rel: str, own: str, mut paths: Vec<str>, mut refs: 
     }
 }
 
-/// Record IDs this record's output references at runtime, excluding itself.
+/// Scan Linux namespace references, including relative sibling links, on any host.
 priv fn tree_references(path: str, outputs: Vec<str>, own: str) -> Vec<str> needs { Machine } fails { Problem } {
     let refs: Vec<str> = []
-    if !std.os.linux() { return refs }
     let base = canonical(path)?
     let paths: Vec<str> = []
     let external = false
     for slot in outputs {
         if !dir("$base/$slot")? { continue }
-        scan_tree(base, slot, own.clone(), mut paths, mut refs, mut external)?
+        scan_tree(base, slot, own.clone(), true, mut paths, mut refs, mut external)?
     }
     refs.sort_by_key(|s: str| -> str { s.clone() })
     refs
@@ -229,23 +254,43 @@ priv fn relocate_file(path: str, prefix: str, target: str, own: str) -> bool nee
     alone
 }
 
-// Mark the record standalone when it needs no other store package. Record the
-// runtime references in a manifest so restores and gc can skip build-only inputs.
-priv fn materialize(record: str, store: str, outputs: Vec<str>, own: str) -> str needs { Machine } fails { Problem } {
+// A non-Linux producer sees real host paths. Keep its whole dependency
+// closure; there is no canonical prefix from which to infer a smaller one.
+priv fn runtime_edges(identity: Identity, scanned: Vec<str>) -> Vec<str> fails { Problem } {
+    let declared: Vec<str> = []
+    for dep in identity.inputs { declared.push(dep.id.clone()) }
+    for id in scanned {
+        if !declared.contains(id) { fail fault(.Integrity, "undeclared runtime dependency: $id", "") }
+    }
+    if !linux_format(identity.action.runsOn) { return declared }
+    let refs = scanned.clone()
+    refs.sort_by_key(|s: str| -> str { s.clone() })
+    refs
+}
+
+// Inspect and seal canonical bytes on every host. Only a native Linux
+// runtime can substitute a local store path into the builder namespace.
+priv fn materialize(record: str, store: str, outputs: Vec<str>, own: str, identity: Identity) -> str needs { Machine } fails { Problem } {
     let files = "$record/files"
-    if !dir(files)? || names(files)?.len() != outputs.len() { fail problem("invalid output tree") }
+    check_output_tree(files, outputs)?
+    let linux = linux_format(identity.action.runsOn)
     let paths: Vec<str> = []
     let refs: Vec<str> = []
     let external = false
     for slot in outputs {
-        if !dir("$files/$slot")? { fail problem("missing output $slot") }
-        scan_tree(files, slot, own.clone(), mut paths, mut refs, mut external)?
+        scan_tree(files, slot, own.clone(), linux, mut paths, mut refs, mut external)?
     }
     seal(files)?
     let sum = digest(files)?
     write("$record/digest", "$sum\n")?
-    let alone = !external
-    if paths.len() != 0 {
+    let runtime = runtime_edges(identity, refs)?
+    write("$record/references", std.json.encode(runtime))?
+    if canonical_only(identity)? {
+        write("$record/canonical-only", sum)?
+        return sum
+    }
+    let alone = !external && runtime.len() == 0
+    if linux && paths.len() != 0 {
         // Keep canonical bytes for downstream builds and packs. Copy before
         // writing so a restored hardlink cannot modify another file.
         move_scratch(files, "$record/portable")?
@@ -262,12 +307,8 @@ priv fn materialize(record: str, store: str, outputs: Vec<str>, own: str) -> str
         }
         seal(files)?
     }
-    if std.os.linux() {
-        refs.sort_by_key(|s: str| -> str { s.clone() })
-        write("$record/references", std.json.encode(refs))?
-    }
     if alone { write("$record/standalone", sum)? }
-    if paths.len() != 0 { write("$record/runtime", runtime_stamp(store, sum, digest(files)?))? }
+    if linux && paths.len() != 0 { write("$record/runtime", runtime_stamp(store, sum, digest(files)?))? }
     sum
 }
 

@@ -18,9 +18,15 @@ static int safe(const char *p) {
     return *p != '/' && !strchr(p, '\n') && !strchr(p, '\r') && strcmp(p, "..") && strncmp(p, "../", 3) &&
            !strstr(p, "/../") && !(strlen(p) >= 3 && !strcmp(p + strlen(p) - 3, "/.."));
 }
+// The first four modes read upstream archives. The last three only accept
+// canonical snapshots (including v3 cache records) produced by thorn_pack.
+enum { UNPACK_PLAIN, UNPACK_STRIP, UNPACK_PREFIX, UNPACK_DEB, UNPACK_RECORD, UNPACK_TREE, UNPACK_SYSROOT };
+#define MAX_TREE_BYTES (16ULL << 30)
+#define MAX_TREE_ENTRIES 1000000
+#define MAX_TREE_NAMES (256U << 20)
+
 // Debian bootstrap archives hold an inner data.tar.*. Fold usr/{bin,lib} and
 // {bin,lib} into one prefix, excluding configuration, docs and install scripts.
-enum { UNPACK_PLAIN, UNPACK_STRIP, UNPACK_PREFIX, UNPACK_DEB };
 static const char *member(const char *p, int mode, const char *prefix) {
     while (!strncmp(p, "./", 2))
         p += 2;
@@ -38,12 +44,71 @@ static const char *member(const char *p, int mode, const char *prefix) {
         const char *slash = strchr(p, '/');
         return slash ? slash + 1 : NULL;
     }
-    if (mode == UNPACK_PLAIN)
+    if (mode == UNPACK_PLAIN || mode >= UNPACK_RECORD)
         return p;
     size_t len = strlen(prefix);
     return !strncmp(p, prefix, len) && p[len] == '/' ? p + len + 1 : NULL;
 }
-// Extracted paths of one archive. A path may repeat only as a directory.
+// A Linux canonical link must name a store tree. Blood then checks the
+// referenced ID against the record's declared inputs before publication.
+static int store_link(const char *path) {
+    if (strspn(path, "0123456789abcdef") != 64 || path[64] != '-')
+        return 0;
+    const char *name = path + 65;
+    size_t n = strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_0123456789-");
+    return n && n <= 64 && *name != '-' && (*name < '0' || *name > '9') &&
+           (!strncmp(name + n, "/files/", 7) || !strncmp(name + n, "/portable/", 10)) && safe(path);
+}
+
+// The Debian loader and development symlinks are absolute within the Linux
+// sysroot. Permit only the loader itself and versioned counterparts of the
+// same library, never an arbitrary absolute target or a directory.
+static int sysroot_link(const char *rel, const char *target) {
+    const char *lib = "/lib/x86_64-linux-gnu/";
+    if (strncmp(target, lib, strlen(lib)))
+        return 0;
+    target += strlen(lib);
+    if (!strcmp(rel, "out/lib64/ld-linux-x86-64.so.2"))
+        return !strcmp(target, "ld-linux-x86-64.so.2");
+    if (strncmp(rel, "out", 3) || strncmp(rel + 3, lib, strlen(lib)))
+        return 0;
+    const char *name = rel + 3 + strlen(lib);
+    size_t n = strlen(name);
+    return n > 6 && !strncmp(name, "lib", 3) && !strchr(name, '/') && !strcmp(name + n - 3, ".so") &&
+           !strncmp(name, target, n) && target[n] == '.' && target[n + 1] &&
+           strspn(target + n + 1, "0123456789") == strlen(target + n + 1);
+}
+
+static int snapshot_link(const char *rel, const char *target, int mode, const char *prefix) {
+    if (!target || !*target || strlen(target) >= PATH_MAX || strpbrk(target, "\r\n"))
+        return 0;
+    if (*target == '/') {
+        if (mode == UNPACK_TREE)
+            return 0;
+        if (mode == UNPACK_SYSROOT && sysroot_link(rel, target))
+            return 1;
+        size_t n = strlen(prefix);
+        return !strncmp(target, prefix, n) && target[n] == '/' && store_link(target + n + 1);
+    }
+    // Only leading ".." components may ascend. Otherwise a previous symlink
+    // in the target can change the meaning of a later ".." under our feet.
+    size_t depth = 0, up = 0;
+    for (const char *p = rel; *p; p++)
+        depth += *p == '/';
+    while (!strncmp(target, "../", 3) || !strncmp(target, "./", 2)) {
+        int parent = target[1] == '.';
+        up += parent;
+        target += parent ? 3 : 2;
+    }
+    if (!strcmp(target, ".."))
+        return up < depth;
+    if (up <= depth)
+        return safe(target);
+    // files/<slot>/... -> ../../.../<sibling>/files/<slot>/...
+    return mode != UNPACK_TREE && up == depth + 2 && store_link(target);
+}
+
+// Extracted paths of one archive. Only upstream archives may repeat a directory.
 struct seen {
     char **keys;
     size_t cap, len;
@@ -56,7 +121,7 @@ static size_t seen_slot(struct seen *s, const char *key) {
         ;
     return h;
 }
-static int seen_add(struct seen *s, const char *rel, int dir) {
+static int seen_add(struct seen *s, const char *rel, int dir, int strict) {
     if (s->len * 2 >= s->cap) {
         struct seen grown = {calloc(s->cap ? s->cap * 2 : 1024, sizeof(char *)), s->cap ? s->cap * 2 : 1024, s->len};
         if (!grown.keys)
@@ -67,34 +132,95 @@ static int seen_add(struct seen *s, const char *rel, int dir) {
         free(s->keys);
         *s = grown;
     }
-    char key[PATH_MAX];
+    char key[PATH_MAX + 1];
     size_t n = strlen(rel);
     while (n > 1 && rel[n - 1] == '/')
         n--;
     snprintf(key, sizeof key, "%c%.*s", dir ? 'd' : 'f', (int)n, rel);
+    if (strict) {
+        // thorn_pack emits each directory before its children. Requiring it
+        // here excludes implicit directories, aliases and symlink parents.
+        char *slash = strrchr(key + 1, '/');
+        if (slash) {
+            *slash = 0;
+            const char *parent = s->keys[seen_slot(s, key)];
+            if (!parent || parent[0] != 'd')
+                return fail("invalid snapshot parent: %s", key + 1);
+            *slash = '/';
+        }
+    }
     size_t slot = seen_slot(s, key);
     if (s->keys[slot])
-        return dir && s->keys[slot][0] == 'd' ? 0 : fail("duplicate archive entry: %s", key + 1);
+        return !strict && dir && s->keys[slot][0] == 'd' ? 0 : fail("duplicate archive entry: %s", key + 1);
     if (!(s->keys[slot] = strdup(key)))
         return fail("out of memory");
     s->len++;
     return 0;
 }
+// Comparing archive names alone would miss case and Unicode collisions on
+// the receiving filesystem. NO_OVERWRITE can silently skip such an entry.
+static int fresh_member(const char *file) {
+#ifdef _WIN32
+    wchar_t *path = win_wide_path(file);
+    if (!path)
+        return 0;
+    DWORD attr = GetFileAttributesW(path), err = GetLastError();
+    free(path);
+    return attr == INVALID_FILE_ATTRIBUTES && err == ERROR_FILE_NOT_FOUND;
+#else
+    struct stat st;
+    return lstat(file, &st) != 0 && errno == ENOENT;
+#endif
+}
 static int extract(struct archive *a, const char *dest, int mode, const char *prefix, struct seen *seen, char **top) {
     struct archive_entry *e;
-    int rc, count = 0;
+    int rc, count = 0, entries = 0, strict = mode >= UNPACK_RECORD, root_seen = 0;
+    unsigned long long remaining = MAX_TREE_BYTES;
+    size_t names_left = MAX_TREE_NAMES;
     while ((rc = archive_read_next_header(a, &e)) == ARCHIVE_OK) {
         const char *name = archive_entry_pathname(e);
+        mode_t type = archive_entry_filetype(e);
+        la_int64_t size = archive_entry_size(e);
+        const char *sym = archive_entry_symlink(e);
+        if (++entries > MAX_TREE_ENTRIES || size < 0 || (unsigned long long)size > remaining ||
+            (type == AE_IFREG && !archive_entry_size_is_set(e)))
+            return fail("archive exceeds entry or expanded size limit");
+        remaining -= (unsigned long long)size;
+        if (sym) {
+            size_t length = strlen(sym);
+            if (length >= PATH_MAX || length > remaining)
+                return fail("archive symlink exceeds size limit");
+            remaining -= length;
+        }
+        if (!name || strlen(name) >= PATH_MAX || strlen(name) > names_left)
+            return fail("archive path too long");
+        names_left -= strlen(name);
+        unsigned depth = 0;
+        for (const char *p = name; *p; p++)
+            if (*p == '/' && ++depth > 128)
+                return fail("archive path too deep");
         if (!safe(name))
             return fail("invalid archive path: %s", name);
         const char *rel = member(name, mode, prefix);
-        if (!rel || !*rel || !strcmp(rel, "."))
+        if (!rel)
             continue;
+        if (strict && (archive_entry_hardlink(e) || archive_entry_sparse_count(e) || !!sym != (type == AE_IFLNK) ||
+                       (*rel && type != AE_IFDIR && rel[strlen(rel) - 1] == '/') ||
+                       strstr(rel, "//") || strstr(rel, "/./") ||
+                       (strlen(rel) >= 2 && !strcmp(rel + strlen(rel) - 2, "/."))))
+            return fail("invalid snapshot entry: %s", name);
+        if (!*rel || !strcmp(rel, ".")) {
+            if (strict && (type != AE_IFDIR || root_seen))
+                return fail("invalid snapshot root");
+            root_seen = 1;
+            continue;
+        }
         if (!safe(rel))
             return fail("invalid archive path");
-        mode_t type = archive_entry_filetype(e);
         if (type != AE_IFREG && type != AE_IFDIR && type != AE_IFLNK && !archive_entry_hardlink(e))
             return fail("unsupported entry: %s", name);
+        if (strict && sym && !snapshot_link(rel, sym, mode, prefix))
+            return fail("unsafe snapshot symlink: %s", name);
         if (mode == UNPACK_STRIP) {
             const char *p = name;
             while (!strncmp(p, "./", 2))
@@ -105,11 +231,18 @@ static int extract(struct archive *a, const char *dest, int mode, const char *pr
             if (strlen(*top) != n || strncmp(*top, p, n))
                 return fail("archive has more than one top-level directory: %s and %.*s", *top, (int)n, p);
         }
-        if (seen_add(seen, rel, type == AE_IFDIR))
+        if (seen_add(seen, rel, type == AE_IFDIR, strict))
             return -1;
         char file[PATH_MAX];
         if (snprintf(file, sizeof file, "%s/%s", dest, rel) >= (int)sizeof file)
             return fail("archive path too long");
+        if (strict) {
+            size_t n = strlen(file);
+            if (file[n - 1] == '/')
+                file[n - 1] = 0;
+            if (!fresh_member(file))
+                return fail("colliding snapshot path: %s", name);
+        }
         if (archive_entry_hardlink(e)) {
             const char *link = member(archive_entry_hardlink(e), mode, prefix);
             char target[PATH_MAX];
@@ -120,7 +253,7 @@ static int extract(struct archive *a, const char *dest, int mode, const char *pr
         }
         archive_entry_set_pathname(e, file);
         mode_t perm = archive_entry_perm(e) & 0777;
-        if (mode != UNPACK_PLAIN)
+        if (mode != UNPACK_PLAIN && !strict)
             perm = type == AE_IFDIR ? 0755 : (perm & 0111 ? 0755 : 0644);
         archive_entry_set_perm(e, perm);
         if (archive_read_extract(a, e,
@@ -133,7 +266,7 @@ static int extract(struct archive *a, const char *dest, int mode, const char *pr
         return fail("reading archive: %s", archive_error_string(a));
     if (!count && mode == UNPACK_PREFIX)
         return fail("archive has no entries under %s", prefix);
-    if (!count && mode != UNPACK_PLAIN)
+    if (!count && mode != UNPACK_PLAIN && mode != UNPACK_TREE)
         return fail("archive has no entries");
     return 0;
 }
@@ -162,9 +295,16 @@ static la_ssize_t inner_read(struct archive *a, void *ctx, const void **buf) {
 }
 static int unpack_deb(struct archive *a, const char *path, const char *dest) {
     struct archive_entry *e;
-    int rc;
+    int rc, entries = 0;
+    unsigned long long remaining = MAX_TREE_BYTES;
     while ((rc = archive_read_next_header(a, &e)) == ARCHIVE_OK) {
-        if (strncmp(archive_entry_pathname(e), "data.tar", 8))
+        const char *name = archive_entry_pathname(e);
+        la_int64_t size = archive_entry_size(e);
+        if (!name || strlen(name) >= PATH_MAX || ++entries > MAX_TREE_ENTRIES ||
+            size < 0 || (unsigned long long)size > remaining)
+            return fail("invalid or oversized Debian archive");
+        remaining -= (unsigned long long)size;
+        if (strncmp(name, "data.tar", 8))
             continue;
         struct inner *in = malloc(sizeof *in);
         if (!in)
@@ -181,11 +321,19 @@ static int unpack_deb(struct archive *a, const char *path, const char *dest) {
     return rc == ARCHIVE_EOF ? fail("no data archive in %s", path) : fail("reading %s: %s", path, archive_error_string(a));
 }
 int thorn_unpack(const char *path, const char *dest, int mode, const char *prefix) {
-    if (mode < UNPACK_PLAIN || mode > UNPACK_DEB || (mode == UNPACK_PREFIX) != !!*prefix)
+    int strict = mode >= UNPACK_RECORD;
+    if (mode < UNPACK_PLAIN || mode > UNPACK_SYSROOT || (mode == UNPACK_PREFIX || strict) != !!*prefix)
         return fail("invalid unpack mode");
-    struct archive *a = reader();
+    struct archive *a = strict ? archive_read_new() : reader();
+    if (strict && (archive_read_support_format_tar(a) != ARCHIVE_OK ||
+                   archive_read_support_filter_zstd(a) != ARCHIVE_OK)) {
+        archive_read_free(a);
+        return fail("tar.zst support unavailable");
+    }
     int rc = archive_read_open_filename(a, path, 65536) != ARCHIVE_OK
                  ? fail("opening %s: %s", path, archive_error_string(a))
+             : strict && (archive_filter_count(a) != 2 || archive_filter_code(a, 0) != ARCHIVE_FILTER_ZSTD)
+                 ? fail("expected tar.zst snapshot")
              : mode == UNPACK_DEB ? unpack_deb(a, path, dest)
                                   : unpack(a, dest, mode, prefix);
     archive_read_free(a);

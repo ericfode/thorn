@@ -1,0 +1,321 @@
+namespace thorn;
+
+// A shared lease keeps the job limit fixed while any builder is connected.
+// The last process to exit releases it, so changing the limit on restart
+// needs no persistent configuration or stale PID cleanup.
+priv fn serve_lease(home: str, jobs: u64) -> i32 needs { Machine } fails { Problem } {
+    let base = "$home/locks/serve"
+    let gate = step_lock("$base-config")?
+    defer { casket.close_fd(gate) }
+    let active = Sys.lock(c("$base-active")?, 2)
+    if active == -2 {
+        if read("$base-limit")? != "$jobs" { fail usage("inconsistent serve max_jobs for $home") }
+    } else {
+        ok(active)?
+        defer { casket.close_fd(active) }
+        write_scratch("$base-limit", "$jobs")?
+    }
+    let lease = Sys.lock(c("$base-active")?, 1)
+    ok(lease)?
+    lease
+}
+
+// With take=false, return the number of busy slots. With take=true,
+// return a held descriptor, or -2 if no slot is available. Serialize the
+// probes so checking status cannot make an idle server appear saturated.
+priv fn serve_slots(cfg: Config, jobs: u64, take: bool) -> i32 needs { Machine } fails { Problem } {
+    let gate = step_lock("${cfg.home}/locks/serve-probe")?
+    defer { casket.close_fd(gate) }
+    let busy: i32 = 0
+    for i in 0..jobs {
+        let fd = Sys.lock(c("${cfg.home}/locks/serve-slot-$i")?, 2)
+        if fd == -2 { busy += 1; continue }
+        ok(fd)?
+        if take { return fd }
+        casket.close_fd(fd)
+    }
+    if take { -2 } else { busy }
+}
+
+priv fn serve_status(cfg: Config, options: ServeOptions) -> PeerStatus needs { Machine } fails { Problem } {
+    let builder = local_builder(cfg)?
+    let busy = serve_slots(cfg, options.max_jobs, false)?
+    PeerStatus {
+        name: "", protocol: 1, version: version(), max_jobs: options.max_jobs, busy: busy.to_u64(),
+        cache_only: options.cache_only, allow_network: !cfg.options.offline && options.allow_network && !options.cache_only,
+        can_script: builder_can_script(builder), builder,
+    }
+}
+
+priv fn serve_inventory(cfg: Config, have: Have) -> Want needs { Machine } fails { Problem, PeerError } {
+    let want = Want { records: [], trees: [], raw: [], present: [] }
+    for id in have.records {
+        if !store_id(id) { fail serve_error("protocol", "invalid inventory record") }
+        let path = "${cfg.home}/store/$id"
+        if exists(path)? {
+            want.present.push(PeerDigest { id: id.clone(), digest: verify(path)? })
+        } else { want.records.push(id.clone()) }
+    }
+    for hash in have.trees {
+        if !valid_hash(hash) { fail serve_error("protocol", "invalid tree digest") }
+        let path = peer_tree(cfg, hash)
+        if !dir(path)? { want.trees.push(hash.clone()) }
+        else if digest(path)? != hash { fail fault(.Integrity, "corrupt source tree $hash", "") }
+    }
+    for hash in have.raw {
+        if !valid_hash(hash) { fail serve_error("protocol", "invalid archive digest") }
+        let path = "${cfg.home}/sources/$hash"
+        if !exists(path)? { want.raw.push(hash.clone()) }
+        else if file_hash(path)? != hash { fail fault(.Integrity, "corrupt archive $hash", "") }
+    }
+    want
+}
+
+priv fn serve_source(cfg: Config, source: PutSource, blob: str) needs { Machine } fails { Problem, PeerError } {
+    let hash = source.digest
+    let tree = source.kind == "tree"
+    if (!tree && source.kind != "raw") || !valid_hash(hash) || !valid_hash(source.blob) {
+        fail serve_error("protocol", "invalid source metadata")
+    }
+    if file_hash(blob)? != source.blob || (!tree && hash != source.blob) {
+        fail fault(.Integrity, "source blob digest mismatch", "")
+    }
+    let stage = blob.clone()
+    if tree {
+        stage = "${cfg.tmp}/tree"
+        unpack_peer(blob, stage, true)?
+        // COPY drops the top-level .git, so it must already be absent here.
+        if names(stage)?.contains(".git") || digest(stage)? != hash {
+            fail fault(.Integrity, "source tree digest mismatch", "")
+        }
+    }
+    let dest = if tree { peer_tree(cfg, hash) } else { "${cfg.home}/sources/$hash" }
+    let fd = step_lock("${cfg.home}/locks/source-$hash")?
+    defer { casket.close_fd(fd) }
+    if !exists(dest)? { publish(stage, dest)?; return }
+    let current = if tree { digest(dest)? } else { file_hash(dest)? }
+    if current != hash { fail fault(.Integrity, "conflicting source $hash", "") }
+}
+
+priv fn serve_import(cfg: Config, item: Record, blob: str) needs { Machine } fails { Problem, PeerError } {
+    let id = item.id
+    if !store_id(id) { fail serve_error("protocol", "invalid record ID") }
+    let stage = "${cfg.tmp}/record"
+    let dest = "${cfg.home}/store/$id"
+    import_peer_record(stage, dest, blob, item)?
+    let fd = step_lock("${cfg.home}/locks/store-${id[0..64]}")?
+    defer { casket.close_fd(fd) }
+    if !exists(dest)? { publish(stage, dest)?; return }
+    if verify(dest)? != item.digest { fail fault(.Integrity, "conflicting peer record $id", "") }
+}
+
+priv fn serve_error(code: str, message: str) -> PeerError {
+    let kind: Fault = match code {
+        "integrity" | "protocol" | "fingerprint_mismatch" => .Integrity,
+        "missing_input" => .NotFound,
+        _ => .Other,
+    }
+    PeerError { code: code.clone(), problem: fault(kind, message, "") }
+}
+
+priv fn serve_body<T: std.Json>(msg: Envelope) -> T fails { PeerError } {
+    try { peer_body<T>(msg)? } catch { err => fail PeerError { code: "protocol", problem: err } }
+}
+
+priv fn serve_progress(rid: u64, phase: Phase, build: PeerBuild) needs { Machine } fails { Problem } {
+    let update = Progress {
+        phase, subject: build.identity.action.name.clone(), version: build.version.clone(), key: build.id[0..64].clone(),
+    }
+    stdio_reply(rid, "progress", std.json.encode(PeerProgress { update }), "")?
+}
+
+// Only canonical store slots and a digest-addressed snapshot enter the
+// executor. No caller path, Git URL, registry or JavaScript is resolved.
+priv fn serve_build(cfg: Config, options: ServeOptions, rid: u64, build: PeerBuild) -> PeerBuilt
+    needs { Machine } fails { Problem, PeerError } {
+    let id = build.id
+    let identity = build.identity
+    let a = identity.action
+    validate_identity(id, identity)?
+    if a.runsOn != cfg.platform { fail serve_error("unsupported_platform", "cannot build for ${a.runsOn} on ${cfg.platform}") }
+    let builder = local_builder(cfg)?
+    if (a.script != "" && !builder_can_script(builder)) ||
+        identity_id(make_identity(a, identity.inputs, identity.source, builder)?) != id {
+        fail serve_error("fingerprint_mismatch", "builder fingerprint mismatch for $id")
+    }
+    if build.version.len > 1024 || build.input_digests.len() != identity.inputs.len() {
+        fail serve_error("protocol", "invalid build metadata")
+    }
+    serve_progress(rid, .Check, build)?
+    let config = cfg.clone()
+    config.options.offline = cfg.options.offline || !options.allow_network || !build.allow_network
+    if a.network != "" && config.options.offline { fail serve_error("denied", "peer network access denied") }
+    let refs: Vec<str> = []
+    for i in 0..identity.inputs.len() {
+        let dep = identity.inputs[i]
+        let path = "${cfg.home}/store/${dep.id}"
+        if !exists(path)? { fail serve_error("missing_input", "missing build input ${dep.id}") }
+        if verify(path)? != build.input_digests[i] || !load_identity(path)?.action.outputs.contains(dep.slot) {
+            fail serve_error("integrity", "input digest or slot mismatch for ${dep.id}")
+        }
+        refs.push("${canonical(path)?}/${dep.slot}")
+    }
+    let dest = "${cfg.home}/store/$id"
+    let fd = step_lock("${cfg.home}/locks/store-${id[0..64]}")?
+    defer { casket.close_fd(fd) }
+    // Duplicate requests wait for the first publisher before competing for
+    // a job slot. A verified hit consumes no execution capacity.
+    if exists(dest)? { return PeerBuilt { id: id.clone(), digest: verify(dest)?, reused: true } }
+    let slot = serve_slots(cfg, options.max_jobs, true)?
+    if slot == -2 { fail serve_error("busy", "no peer build slot available") }
+    defer { casket.close_fd(slot) }
+    let work = "${cfg.tmp}/work"
+    mkdir(work)?
+    if identity.source != "" {
+        let tree = peer_tree(cfg, identity.source)
+        if !dir(tree)? { fail serve_error("missing_input", "missing source tree ${identity.source}") }
+        copy(tree, "$work/src")?
+        if digest("$work/src")? != identity.source { fail serve_error("integrity", "source snapshot changed") }
+    }
+    let phase: Phase = if a.archives.len() != 0 { .Unpack } else if a.files.len() != 0 { .Compose } else { .Build }
+    serve_progress(rid, phase, build)?
+    let s = Step { module: 0, version: build.version.clone(), inputs: [], action: a.clone() }
+    let sum = try { execute_action(config, s, identity, refs, work)? } catch {
+        err => {
+            let issue = err.clone()
+            issue.step = step_label(s)
+            let code = match issue.kind {
+                .Cancelled => "cancelled", .Offline => "missing_input", .Integrity => "integrity", .Io => "io",
+                _ => "build_failed",
+            }
+            fail PeerError { code, problem: issue }
+        },
+    }
+    PeerBuilt { id: id.clone(), digest: sum, reused: false }
+}
+
+priv struct ServerReply { kind: str, body: str, keep_open: bool = true }
+
+// Build logs are arbitrary bytes. Bound the text again after replacing
+// malformed UTF-8, which can expand each bad byte to three bytes.
+priv fn serve_log(path: str) -> PeerLog needs { std.sys.Fs } {
+    let empty = PeerLog { text: "", truncated: false }
+    let size = try { std.sys.Fs.stat(path)?.len } catch { _ => return empty }
+    if size == 0 { return empty }
+    let fd = std.sys.Fs.open(path, .Read) ?? { return empty }
+    defer { std.sys.close_quiet(move fd) }
+    let buf = std.bytes.Bytes.new()
+    let offset = if size > 8192 { size - 8192 } else { 0u64 }
+    let _ = try { std.sys.Fs.read_at(fd, offset, 8192, mut buf)? } catch { _ => return empty }
+    let text = std.text.from_utf8_lossy(buf.view_of())
+    let start = if text.len > 8192 { text.len - 8192 } else { 0u64 }
+    while !text.is_char_boundary(start) { start += 1 }
+    PeerLog { text: text[start..text.len].clone(), truncated: offset != 0 || start != 0 }
+}
+
+// Return the terminal response to the transport only after all locks on
+// this request's store data have been released.
+priv fn serve_operation(engine: Engine, options: ServeOptions, msg: Envelope, blob: str, mut log: PeerLog) -> ServerReply
+    needs { Machine } fails { Problem, PeerError } {
+    let run = begin_peer(engine)? ?? fail serve_error("busy", "peer store is busy")
+    defer { finish(run) }
+    let cfg = run.cfg
+    match msg.kind {
+        "hello" => {
+            let hello = serve_body<Hello>(msg)?
+            if hello.protocol != 1 { fail serve_error("protocol", "expected THP1") }
+            ServerReply { kind: "hello_ok", body: std.json.encode(serve_status(cfg, options)?) }
+        },
+        "have" => ServerReply { kind: "want", body: std.json.encode(serve_inventory(cfg, serve_body<Have>(msg)?)?) },
+        "get_record" => {
+            let id = serve_body<GetRecord>(msg)?.id
+            if !store_id(id) { fail serve_error("protocol", "invalid record ID") }
+            let path = "${cfg.home}/store/$id"
+            if !exists(path)? { fail serve_error("missing_input", "missing record $id") }
+            let record = export_record(path, blob)?
+            ServerReply { kind: "record", body: std.json.encode(PeerRecord { record }) }
+        },
+        "put_source" => {
+            serve_source(cfg, serve_body<PutSource>(msg)?, blob)?
+            ServerReply { kind: "stored", body: "{}" }
+        },
+        "put_record" => {
+            serve_import(cfg, serve_body<PeerRecord>(msg)?.record, blob)?
+            ServerReply { kind: "stored", body: "{}" }
+        },
+        "build" => {
+            defer { log = serve_log("${cfg.tmp}/work/build.log") }
+            let result = serve_build(cfg, options, msg.rid, serve_body<PeerBuild>(msg)?)?
+            ServerReply { kind: "built", body: std.json.encode(result) }
+        },
+        _ => fail serve_error("protocol", "expected a peer request"),
+    }
+}
+
+priv fn serve_failure(error: PeerError) -> ServerReply {
+    let bounded = error.clone()
+    let issue = error.problem
+    if issue.message.len > 8192 { bounded.problem.message = issue.message[0..std.text.floor_char_boundary(issue.message, 8192)].clone() }
+    if issue.diagnostic.len > 8192 { bounded.problem.diagnostic = issue.diagnostic[0..std.text.floor_char_boundary(issue.diagnostic, 8192)].clone() }
+    ServerReply { kind: "error", body: std.json.encode(bounded), keep_open: error.code != "protocol" }
+}
+
+// Transfers are outside the sweep barrier. The per-directory lease keeps
+// a concurrent sweep from deleting a live transfer and dies with the server.
+priv fn serve_one(engine: Engine, options: ServeOptions, request: Incoming, mut greeted: bool) -> bool
+    needs { Machine } fails { Problem } {
+    let msg = request.msg
+    let upload = msg.kind == "put_source" || msg.kind == "put_record"
+    if (!greeted && msg.kind != "hello") || (request.blob_len > 0 && !upload) {
+        let reason = if !greeted { "expected hello first" } else { "unexpected payload" }
+        stdio_reply(msg.rid, "error", std.json.encode(serve_error("protocol", reason)), "")?
+        return false
+    }
+    if options.cache_only && (upload || msg.kind == "build") {
+        stdio_reply(msg.rid, "error", std.json.encode(serve_error("denied", "peer is cache-only")), "")?
+        return request.blob_len == 0
+    }
+    let dir = "${engine.options.home}/tmp/rpc-${casket.Native.random()}-${casket.Native.random()}"
+    let lease: i32 = -1
+    let blob = "$dir/blob"
+    if upload || msg.kind == "get_record" {
+        try { std.sys.Fs.create_dir_mode(dir, 448u32)? } catch { _ => fail fault(.Io, "cannot stage peer transfer", "") }
+        lease = try { step_lock("$dir/lease")? } catch { err => { clean(dir); fail err } }
+    }
+    defer {
+        if lease >= 0 {
+            if windows_host() { casket.close_fd(lease) }
+            clean(dir)
+            if !windows_host() { casket.close_fd(lease) }
+        }
+    }
+    if upload { stdio_blob(blob, request.blob_len)? }
+    let log = PeerLog { text: "", truncated: false }
+    let reply = try { serve_operation(engine, options, msg, blob, mut log)? } catch {
+        PeerError { code, problem } => serve_failure(PeerError { code, problem }),
+        Problem { message, kind, hint, step, diagnostic, exit_code } => {
+            let code = if kind is .Io { "io" } else { "integrity" }
+            let issue = Problem { message, kind, hint, step, diagnostic, exit_code }
+            serve_failure(PeerError { code, problem: issue })
+        },
+    }
+    if reply.kind == "hello_ok" { greeted = true }
+    if log.text != "" { stdio_reply(msg.rid, "log", std.json.encode(log), "")? }
+    stdio_reply(msg.rid, reply.kind, reply.body, if reply.kind == "record" { blob.clone() } else { "" })?
+    reply.keep_open
+}
+
+priv fn serve_stdio(engine: Engine, options: ServeOptions) needs { Machine } fails { Problem } {
+    let guard = std.sys.ignore_sigpipe_scoped() ?? fail fault(.Io, "cannot guard peer stream", "")
+    defer { std.sys.SigpipeGuard.restore(move guard) }
+    let lease: i32 = -1
+    if !options.cache_only { lease = serve_lease(engine.options.home, options.max_jobs)? }
+    defer { if lease >= 0 { casket.close_fd(lease) } }
+    let greeted = false
+    while stdio_request()? is .Some { value } {
+        // Reclaim arena-backed native arguments after each request.
+        provide { std.mem.Arena } {
+            if !serve_one(engine, options, value, mut greeted)? { return }
+        }
+    }
+}

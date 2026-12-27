@@ -72,17 +72,17 @@ let child = env.run(["hello"])?
   and resolves relative recipe paths. For file targets, the lock lives beside
   the recipe. An empty target discovers `project.js`, `thorn.js` or `package.js`.
   `install` resolves package names independently of the current project's lock.
-- An engine is a configuration handle. Each operation acquires and releases
-  the store lock, including on errors. `search`, `info`, `versions`, `list`
-  and a `gc` preview share it; other operations hold it exclusively. A call
+- An engine is a configuration handle. Ordinary package operations acquire
+  and release the store lock, including on errors. `search`, `info`, `versions`,
+  `list` and a `gc` preview share it. Writers hold it exclusively. A call
   that has to wait emits `Phase.Waiting` first. Don't call back into the same store from
   a progress handler. Use `lock` to pin inputs across operations; a `Plan` is
   an inspection result, not an executable snapshot.
 - The default is serial, with the caller owning signal handling. Linux
   `cores > 1` is for single-threaded hosts: steps build in forked workers.
   Events always reach your `thorn.Events` layer in the calling process; a
-  worker's events arrive when that step finishes. Darwin and Windows always
-  schedule serially. The CLI opts into signal cancellation and parallelism explicitly.
+  worker's events arrive when that step finishes. Darwin and Windows run
+  local steps serially. Remote jobs can run in parallel on any coordinator.
 - `Progress` carries facts, not display instructions: a phase, the step's
   name, version and store key, its position in the plan, and a `message` for
   `Miss` and `Warning`. A `Build` lasts until the next event.
@@ -95,6 +95,8 @@ let child = env.run(["hello"])?
 | `refresh()` | Registry commit |
 | `plan(target)`, `plan.why(name)` | Typed steps and roots, paths to a dependency; fetches the plan's Git sources into the store |
 | `build(target)` | All named outputs, one primary output per root, built and reused counts |
+| `probe_peer(name)` | `PeerStatus` with the builder fingerprint, protocol, policy and busy slots |
+| `serve(options)` | Serve one THP1 stream until EOF or an error |
 | `environment(target)` | Build and ordered executable directories, including runtime tools |
 | `launch(target, command)` | Prepare a run command for a host to spawn or replace itself with; named registry requests reuse a revision-keyed warm launch cache |
 | `env.default_command(package)` | The command named like the package, or its only command |
@@ -123,3 +125,82 @@ display or retry from `kind`, never from the message text.
 The optional `thorn.upgrade(offline, allow_downgrade)` operation requires `thorn.UpgradeSys`
 and is specific to a receipted direct installation of the Thorn executable.
 It never updates an ordinary embedding host.
+
+## Peer builders and caches
+
+Pass an ordered list of [`thorn.Peer` values](src/peers.blood) to `open`.
+The list defaults to empty. The host owns configuration and authentication.
+
+```blood
+let peer = thorn.Peer {
+    name: "linux-box", platform: "linux-amd64", max_jobs: 2,
+    endpoint: .Ssh { destination: "spacebase-build" },
+}
+let engine = thorn.open(thorn.Options {
+    home: home.clone(), cores: 2, peers: [peer],
+})?
+let status = engine.probe_peer("linux-box")?
+let result = engine.pack(cache, thorn.Target {
+    packages: ["coreutils"], platform: status.builder.platform.clone(),
+})?
+```
+
+`Ssh` uses strict host key checking, batch mode, no TTY and no forwarding.
+Set `known_hosts` to an absolute file or configure a pinned SSH alias.
+An empty `command` runs `thorn serve`. A custom vector of simple command
+words can select an embedding host. Keep the remote account and store
+dedicated to authorized clients. A forced command can restrict that account
+to serving. For a subprocess, use `.Process { program, args, env }` with
+an absolute executable and a complete vector of `KEY=VALUE` strings.
+The child receives only that environment.
+
+The coordinator resolves the recipe, owns the lockfile and computes v5 keys
+from the actual builder's policy and script runtime. A `Peer.pin` can require
+an exact `PeerBuilder`. The engine remembers successful handshakes by name,
+platform and endpoint. Offline foreign builds need that saved fingerprint
+or a pin, as well as the required records or inputs. `offline` disables
+outgoing peer connections. `cache: false` disables only the signed global cache.
+
+Thorn checks the local store, permitted peers and eligible signed cache
+entries before execution. Set `prefer_peer: true` to offload compatible
+native steps too. A foreign `runsOn` requires a matching executor for a miss.
+`cores` bounds simultaneous jobs. The lower of the configured and advertised
+`max_jobs` limits a peer. Each limit must be between 1 and 16. Transfer events
+carry `peer`, `sent_bytes` and `received_bytes` for each binary payload.
+`PeerLog` carries a bounded log tail in `message`. An ambiguous disconnect
+triggers a check for a published result. Thorn never blindly resubmits it.
+
+Treat each peer as a trusted producer. Verification binds the result to
+the requested identity, input digests and canonical tree. It cannot prove
+that the producer followed the recipe. Peer records carry no public cache
+signature. Set `allow_private` only when the peer may receive project or
+delegated recipes, Git or local snapshots, private inputs and their derived
+records. The default also withholds their inventory IDs. A client with
+`cache_only` set only reads. Both sides must enable `allow_network` for
+peer downloads or network-enabled actions.
+
+### Serving from an embedding host
+
+After the usual `thorn.helper()` hook, enter the serving branch before any
+UI output. Reserve stdin and stdout for framed RPC and use stderr for
+host diagnostics. The engine provides `thorn.Silent` inside `serve`.
+
+```blood
+let engine = thorn.open(thorn.Options { home: server_home.clone() })?
+engine.serve(thorn.ServeOptions { max_jobs: 2 })?
+```
+
+Start one process per connection. Processes serving the same store share
+execution slots and must agree on capacity. Active requests hold a shared
+store lock and use per-record and per-source locks. Idle clients do not
+block GC. `ServeOptions.cache_only` allows only handshake, inventory and
+record reads. Every client with read access can request any record in that
+store. The server executes resolved actions directly and never evaluates
+caller JavaScript or dispatches to another peer.
+
+`build` and `restore` can retain outputs whose builder or target differs
+from the host. Those records keep their canonical bytes in `files/` with
+a separate `canonical-only` marker. Use `pack` for a complete v3 index,
+including build inputs. A compatible host restores the runtime closure
+and relocates it locally. Launch, environment and profile operations
+reject incompatible roots, including ones selected through recipe imports.

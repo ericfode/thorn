@@ -1,0 +1,302 @@
+namespace thorn;
+
+priv struct Incoming { msg: Envelope, blob_len: u64 }
+
+// Leave user credentials, agent sockets and other ambient environment behind.
+// Only the configured endpoint supplies a command, never the plan or a frame.
+priv fn peer_command(peer: Peer) -> std.sys.Command needs { std.sys.Env } {
+    match peer.endpoint {
+        .Process { program, args, env } => {
+            let cmd = std.sys.command(program)
+            for arg in args { std.sys.arg(mut cmd, arg) }
+            cmd.env = .Some { value: env.clone() }
+            cmd
+        },
+        .Ssh { destination, known_hosts, command } => {
+            let cmd = std.sys.command("ssh")
+            std.sys.arg(mut cmd, "-T")
+            for option in ["BatchMode=yes", "StrictHostKeyChecking=yes", "ClearAllForwardings=yes", "ForwardAgent=no", "ForwardX11=no"] {
+                std.sys.arg(mut cmd, "-o")
+                std.sys.arg(mut cmd, option)
+            }
+            if known_hosts != "" {
+                std.sys.arg(mut cmd, "-o")
+                std.sys.arg(mut cmd, "UserKnownHostsFile=$known_hosts")
+            }
+            std.sys.arg(mut cmd, destination)
+            if command.len() == 0 {
+                std.sys.arg(mut cmd, "thorn")
+                std.sys.arg(mut cmd, "serve")
+            } else {
+                for arg in command { std.sys.arg(mut cmd, arg) }
+            }
+            let env: Vec<str> = []
+            for key in ["HOME", "USER", "PATH", "SystemRoot"] {
+                if std.sys.Env.var(key) is .Some { value } { env.push("$key=$value") }
+            }
+            cmd.env = .Some { value: env }
+            cmd
+        },
+    }
+}
+
+// Bytes read beyond an envelope can be the start of a blob or the next event.
+// Each connection has one outstanding request, with a monotonic deadline.
+priv struct PeerLink {
+    child: std.sys.IoChild
+    buffered: std.bytes.Bytes
+    name: str
+    ssh: bool
+    signals: bool
+    rid: u64 = 0
+    deadline: u64 = 0
+    diagnostics: u64 = 0
+    events: u64 = 0
+    pending: bool = false
+    busy: bool = false
+}
+
+priv fn connect_peer(peer: Peer, signals: bool) -> PeerLink needs { Machine } fails { Problem } {
+    let cmd = peer_command(peer)
+    cmd.timeout_ns = 21600000000000
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true,
+        })?
+    } catch { _ => fail fault(.Io, "cannot start peer ${peer.name}: ${cmd.program}", "") }
+    PeerLink {
+        child: move child, buffered: std.bytes.Bytes.new(), name: peer.name.clone(),
+        signals, ssh: peer.endpoint is .Ssh { .. },
+    }
+}
+
+priv fn close_peer(move link: PeerLink) needs { Machine } {
+    link.child.close_stdin()
+    if !link.pending && !std.tasks.scope_cancelled() {
+        // Give a normal server time to release its session. Never wait on an
+        // unbounded drain of attacker-controlled output.
+        let until = std.sys.Clock.now() + 500000000
+        while std.sys.Clock.now() < until {
+            if (link.child.try_wait() ?? .None) is .Some { .. } { break }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+    }
+    link.child.abort()
+}
+
+priv fn peer_io(name: str, message: str) -> Problem { fault(.Io, "peer $name: $message", "") }
+
+priv fn check_deadline(link: PeerLink) needs { Machine } fails { Problem } {
+    if std.tasks.scope_cancelled() || (link.signals && casket.requested(.PendingSignals)) {
+        fail fault(.Cancelled, "peer ${link.name} cancelled", "")
+    }
+    if std.sys.Clock.now() >= link.deadline { fail peer_io(link.name, "request timed out") }
+}
+
+priv fn peer_write(mut link: PeerLink, data: [u8]) needs { Machine } fails { Problem } {
+    let offset: u64 = 0
+    while offset < data.len {
+        check_deadline(link)?
+        let n = try { link.child.write_some(data[offset..data.len])? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0u64,
+            _ => fail peer_io(link.name, "cannot write request"),
+        }
+        if n == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+        offset += n
+    }
+}
+
+priv fn payload_size(path: str) -> u64 needs { std.sys.Fs } fails { Problem } {
+    if path == "" { return 0 }
+    let st = std.sys.Fs.stat(path) ?? fail fault(.Io, "cannot stat payload $path", "")
+    if st.kind != std.sys.FileKind.File { fail protocol_error("invalid payload file") }
+    st.len
+}
+
+priv fn transfer(name: str, subject: str, sent: u64, received: u64) needs { Events } {
+    Events.emit(Progress { phase: .Transfer, peer: name.clone(), subject: subject.clone(), sent_bytes: sent, received_bytes: received })
+}
+
+priv fn send_request(mut link: PeerLink, kind: str, body: str, blob: str) needs { Machine } fails { Problem } {
+    if link.pending || link.buffered.len() != 0 { fail protocol_error("out-of-order request or response") }
+    link.rid += 1
+    link.diagnostics = 0
+    link.events = 0
+    link.pending = true
+    link.busy = false
+    let budget: u64 = if kind == "hello" { 30000000000 } else if kind == "build" { 18000000000000 } else { 3600000000000 }
+    link.deadline = std.sys.Clock.now() + budget
+    let json = peer_json(link.rid, kind, body)?
+    let size = payload_size(blob)?
+    let head = peer_header(json.len, size)?
+    head.push_str(json)
+    peer_write(mut link, head.view_of())?
+    if blob == "" { return }
+    let fd = std.sys.Fs.open(blob, .Read) ?? fail peer_io(link.name, "cannot open $blob")
+    defer { std.sys.close_quiet(move fd) }
+    let buf = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    while pos < size {
+        buf.clear()
+        let n = std.sys.Fs.read_at(fd, pos, 65536, mut buf) ?? fail peer_io(link.name, "cannot read $blob")
+        if n == 0 || n > size - pos { fail peer_io(link.name, "payload changed during transfer") }
+        peer_write(mut link, buf.view_of())?
+        pos += n
+    }
+    transfer(link.name, kind, size, 0)
+}
+
+// A timeout here is a yield to another ready job. Only the per-request
+// deadline is terminal. Child pipes are nonblocking, including on Darwin.
+priv fn peer_read(mut link: PeerLink, wait_ns: u64) -> bool needs { Machine } fails { Problem } {
+    check_deadline(link)?
+    let n = try { link.child.read_stdout_within(mut link.buffered, wait_ns)? } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return false,
+        _ => fail peer_io(link.name, "cannot read response"),
+    }
+    if n == 0 {
+        if link.rid == 1 && link.ssh {
+            fail fault(.Integrity, "SSH handshake failed for ${link.name}", "check host keys, authentication and the remote command")
+        }
+        if link.buffered.len() != 0 { fail protocol_error("truncated response") }
+        fail peer_io(link.name, "connection closed before response")
+    }
+    true
+}
+
+priv fn poll_frame(mut link: PeerLink, wait_ns: u64) -> Option<Incoming> needs { Machine } fails { Problem } {
+    check_deadline(link)?
+    if link.buffered.len() < 16 {
+        let _ = peer_read(mut link, wait_ns)?
+        if link.buffered.len() < 16 { return .None }
+    }
+    let header = parse_peer_header(link.buffered.view_range(0, 16))?
+    let end = 16 + header.json_len
+    if link.buffered.len() < end {
+        let _ = peer_read(mut link, wait_ns)?
+        if link.buffered.len() < end { return .None }
+    }
+    let msg = parse_envelope(link.buffered.view_range(16, end), header.blob_len)?
+    link.buffered.consume(end)
+    if msg.rid != link.rid { fail protocol_error("mismatched request ID") }
+    .Some { value: Incoming { msg, blob_len: header.blob_len } }
+}
+
+priv fn receive_blob(mut link: PeerLink, path: str, size: u64) needs { Machine } fails { Problem } {
+    let fd = std.sys.Fs.open(path, .CreateNew) ?? fail peer_io(link.name, "cannot create $path")
+    defer { std.sys.close_quiet(move fd) }
+    let remaining = size
+    while remaining > 0 {
+        if link.buffered.len() == 0 {
+            if !peer_read(mut link, 100000000)? { continue }
+        }
+        let n = if remaining < link.buffered.len() { remaining } else { link.buffered.len() }
+        try { std.sys.Fs.write_all(fd, link.buffered.view_range(0, n))? } catch { _ => fail peer_io(link.name, "cannot write $path") }
+        link.buffered.consume(n)
+        remaining -= n
+    }
+    transfer(link.name, "record", 0, size)
+}
+
+// Server reads stop exactly at the frame boundary, including on fragmented
+// stdin. Poll POSIX pipes before each read and each PIPE_BUF-sized write.
+priv fn stdio_ready(fd: i32, events: i16, deadline: u64) needs { Machine } fails { Problem } {
+    if windows_host() { return }
+    let ev = casket.PollFd { fd, events, ready: 0i16 }
+    loop {
+        if std.tasks.scope_cancelled() { fail fault(.Cancelled, "peer stream cancelled", "") }
+        if std.sys.Clock.now() >= deadline { fail fault(.Io, "peer stream timed out", "") }
+        let count = try { casket.Native.poll(mut ev, std.ffi.CNfds.from_u64(1), 250)? } catch {
+            std.os.Errno { code } => if code == 4 { 0i32 } else { -1i32 },
+        }
+        if count < 0 { fail fault(.Io, "cannot poll peer stream", "") }
+        if count > 0 { return }
+    }
+}
+
+priv fn stdio_exact(mut buf: std.bytes.Bytes, size: u64, eof: bool, deadline: u64) -> bool needs { Machine } fails { Problem } {
+    buf.clear()
+    while buf.len() < size {
+        stdio_ready(0, 1i16, deadline)?
+        let n = std.sys.Stdio.read_in_max(mut buf, size - buf.len()) ?? fail fault(.Io, "cannot read peer stream", "")
+        if n == 0 {
+            if eof && buf.len() == 0 { return false }
+            fail protocol_error("truncated request")
+        }
+    }
+    true
+}
+
+priv fn stdio_request() -> Option<Incoming> needs { Machine } fails { Problem } {
+    let buf = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 300000000000
+    if !stdio_exact(mut buf, 16, true, deadline)? { return .None }
+    let header = parse_peer_header(buf.view_of())?
+    let _ = stdio_exact(mut buf, header.json_len, false, deadline)?
+    let msg = parse_envelope(buf.view_of(), header.blob_len)?
+    .Some { value: Incoming { msg, blob_len: header.blob_len } }
+}
+
+priv fn stdio_blob(path: str, size: u64) needs { Machine } fails { Problem } {
+    let fd = std.sys.Fs.open(path, .CreateNew) ?? fail fault(.Io, "cannot create $path", "")
+    defer { std.sys.close_quiet(move fd) }
+    let buf = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 3600000000000
+    let left = size
+    while left > 0 {
+        let n = if left < 65536 { left } else { 65536u64 }
+        let _ = stdio_exact(mut buf, n, false, deadline)?
+        try { std.sys.Fs.write_all(fd, buf.view_of())? } catch { _ => fail fault(.Io, "cannot write $path", "") }
+        left -= n
+    }
+}
+
+priv fn stdio_write(data: [u8], deadline: u64) needs { Machine } fails { Problem } {
+    let pos: u64 = 0
+    let chunk: u64 = if std.os.macos() { 512 } else { 4096 }
+    while pos < data.len {
+        stdio_ready(1, 4i16, deadline)?
+        let end = if data.len - pos < chunk { data.len } else { pos + chunk }
+        try { std.sys.Stdio.write_out(data[pos..end])? } catch { _ => fail fault(.Io, "cannot write peer stream", "") }
+        pos = end
+    }
+}
+
+priv fn stdio_reply(rid: u64, kind: str, body: str, blob: str) needs { Machine } fails { Problem } {
+    let json = peer_json(rid, kind, body)?
+    let size = payload_size(blob)?
+    let head = peer_header(json.len, size)?
+    head.push_str(json)
+    stdio_write(head.view_of(), std.sys.Clock.now() + 30000000000)?
+    if size == 0 { return }
+    let fd = std.sys.Fs.open(blob, .Read) ?? fail fault(.Io, "cannot open $blob", "")
+    defer { std.sys.close_quiet(move fd) }
+    let buf = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let deadline = std.sys.Clock.now() + 3600000000000
+    while pos < size {
+        buf.clear()
+        let n = std.sys.Fs.read_at(fd, pos, 65536, mut buf) ?? fail fault(.Io, "cannot read $blob", "")
+        if n == 0 || n > size - pos { fail fault(.Io, "payload changed during transfer", "") }
+        stdio_write(buf.view_of(), deadline)?
+        pos += n
+    }
+}
+
+// Match the sandbox signal policy while a transport owns child processes.
+priv fn guard_peer_signals(opts: Options) -> std.sys.SigSet needs { Machine } fails { Problem } {
+    let prior = std.sys.SigSet { words: [0; 16] }
+    if opts.peers.len() > 0 && !opts.offline && opts.cancel_on_signal && !windows_host() {
+        let guard = std.sys.SigSet { words: [0; 16] }
+        guard.words[0] = std.sys.BATCH_GUARD_BITS
+        if std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut guard, mut prior) != 0 { fail problem("cannot guard peer signals") }
+    }
+    prior
+}
+
+priv fn unguard_peer_signals(opts: Options, mut prior: std.sys.SigSet) needs { Machine } {
+    if opts.peers.len() > 0 && !opts.offline && opts.cancel_on_signal && !windows_host() {
+        let ignored = std.sys.SigSet { words: [0; 16] }
+        let _ = std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut prior, mut ignored)
+    }
+}

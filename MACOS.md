@@ -106,3 +106,27 @@ reinstalling the same version doesn't. Linux keys don't change.
 Linux sysroots, GNU-specific options and fixed Linux paths are not portable.
 A successful host build does not imply that every registry recipe supports
 the Mac.
+
+## Building through a peer
+
+An Apple silicon coordinator can [use a Linux AMD64 peer](LIBRARY.md#peer-builders-and-caches)
+for steps with `runsOn: "linux-amd64"`. It resolves recipes and pins sources
+on the Mac. The Linux builder supplies its own runtime fingerprint, executes
+the resolved steps and audits Linux binaries. The target ABI can differ
+from the builder platform. For example, a Linux AMD64 builder can produce
+Linux ARM64 output. Native Darwin scripts still require an exact runtime
+and CLT match to offload. Multiple peer jobs can run concurrently while
+local Darwin jobs remain serial.
+
+When either the builder or target is foreign, Thorn stores canonical
+files and a separate `canonical-only` marker. On the Mac it scans Linux
+file contents and links for canonical store references and checks them
+against declared inputs. It leaves Linux paths untouched. The resulting
+paths are suitable for inspection and transfer. Thorn refuses to launch
+them or add them to a profile, including through a warm launch or rollback.
+
+`Engine.pack` includes build inputs even if a previous peer cache hit
+needed only the runtime closure. The v3 index and tree digests travel
+unchanged. Restoring on a compatible Linux machine creates the local
+runtime paths there. To pack offline, keep the peer configured with a
+known or pinned fingerprint and first populate the full closure.

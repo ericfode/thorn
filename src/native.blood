@@ -49,3 +49,26 @@ priv fn ok(rc: i32) needs { Sys } fails { Problem } {
 priv fn digest(path: str) -> str needs { Machine } fails { Problem } {
     Sys.pack(c(path)?, c"") ?? fail problem(Sys.error() ?? "tree digest failed")
 }
+
+// Strict unpack modes in native/archive.c accept only Thorn tar.zst snapshots.
+// Require a new tree, including for an empty source with no archive members.
+priv fn unpack_snapshot(blob: str, dest: str, mode: i32) needs { Machine } fails { Problem } {
+    mkdir(parent(dest))?
+    try { std.sys.Fs.create_dir_mode(dest, 448u32)? } catch { _ => fail problem("cannot create fresh extraction directory: $dest") }
+    if Sys.unpack(c(blob)?, c(dest)?, mode, c(store_prefix())?) < 0 {
+        fail fault(.Integrity, Sys.error() ?? "invalid snapshot", "")
+    }
+}
+
+priv fn unpack_peer(blob: str, dest: str, tree: bool) needs { Machine } fails { Problem } {
+    unpack_snapshot(blob, dest, if tree { 5 } else { 4 })?
+}
+
+priv fn unpack_peer_output(blob: str, dest: str, a: Action) needs { Machine } fails { Problem } {
+    // Debian's glibc and libcrypt seeds include absolute loader and linker
+    // symlinks. Only that layout gets the narrow sysroot exception.
+    let sysroot = a.runsOn == "linux-amd64" && a.platform == "linux-amd64" && a.archives.len() > 0
+    for ar in a.archives { if ar.prefix != "deb" { sysroot = false } }
+    if sysroot { unpack_snapshot(blob, dest, 6)? }
+    else { unpack_peer(blob, dest, false)? }
+}

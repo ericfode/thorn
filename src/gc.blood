@@ -47,16 +47,14 @@ priv fn legacy_record(path: str) -> bool needs { Machine } fails { Problem } {
 // Liveness needs only a record's edges and fetched sources. Decode just those,
 // so records from an older policy keep their closures after an upgrade.
 @derive(std.Json)
-priv struct Edges { action: Fetched, inputs: Vec<Dependency> }
+priv struct Edges { action: Fetched, inputs: Vec<Dependency>, source: str = "" }
 @derive(std.Json)
-priv struct Fetched { archives: Vec<Archive> = [], source: Source }
+priv struct Fetched { archives: Vec<Archive> = [], source: Source, runsOn: str = "" }
 
 priv fn edges(path: str) -> Edges needs { Machine } fails { Problem } {
     let body = read("$path/identity.json")?
     try { std.json.decode<Edges>(body)? } catch { _ => fail problem("invalid identity: $path") }
 }
-
-priv fn record_id(id: str) -> bool { id.len >= 66 && valid_hash(id[0..64]) && id.byte(64) == '-' && word(id[65..id.len]) }
 
 /// Unreferenced store records, then other reclaimable entries relative to home:
 /// runtimes of other Thorn versions and source blobs no live record names.
@@ -78,6 +76,7 @@ priv fn collect(cfg: Config, apply: bool) -> Vec<str> needs { Machine } fails { 
     // closure and can drop their build-only tools. Older records keep every
     // input unless they were verified standalone.
     let sources: Vec<str> = []
+    let trees: Vec<str> = []
     let i: u64 = 0
     while i < live.len() {
         let path = "$store/${live[i]}"
@@ -85,11 +84,15 @@ priv fn collect(cfg: Config, apply: bool) -> Vec<str> needs { Machine } fails { 
         if legacy_record(path)? { continue }
         gc_dir(path)?
         let record = edges(path)?
+        if valid_hash(record.source) { trees.push(record.source.clone()) }
         for ar in record.action.archives { sources.push(ar.sha256.clone()) }
         if record.action.source.sha256 != "" { sources.push(record.action.source.sha256.clone()) }
         let standalone = exists("$path/standalone")? && read("$path/standalone")? == read("$path/digest")?.trim()
-        let referenced = read_references(path)?
-        if referenced is .None && standalone { continue }
+        // Darwin and Windows cannot infer liveness from a canonical prefix.
+        // A pre-peer standalone marker on such a record proves too little.
+        let conservative = record.action.runsOn != "" && !linux_format(record.action.runsOn)
+        let referenced: Option<Vec<str>> = if conservative { .None } else { read_references(path)? }
+        if referenced is .None && standalone && !conservative && !exists("$path/canonical-only")? { continue }
         let deps: Vec<Dependency> = []
         if referenced is .Some { value } {
             for id in value {
@@ -103,7 +106,7 @@ priv fn collect(cfg: Config, apply: bool) -> Vec<str> needs { Machine } fails { 
             for dep in record.inputs { deps.push(dep.clone()) }
         }
         for dep in deps {
-            if !record_id(dep.id) { fail problem("invalid dependency for ${leaf(path)}") }
+            if !store_id(dep.id) || !word(dep.slot) { fail problem("invalid dependency for ${leaf(path)}") }
             let input = "$store/${dep.id}"
             gc_dir(input)?
             gc_dir("$input/files/${dep.slot}")?
@@ -117,7 +120,7 @@ priv fn collect(cfg: Config, apply: bool) -> Vec<str> needs { Machine } fails { 
     // that are corrupt, half removed or from an older policy.
     let unused: Vec<str> = []
     for id in names(store)? {
-        if live.contains(id) || !record_id(id) { continue }
+        if live.contains(id) || !store_id(id) { continue }
         // A legacy record has no v3 identity or verifiable dependency graph.
         // Keep these until migration, rather than guessing what is safe to delete.
         if legacy_record("$store/$id")? { continue }
@@ -131,8 +134,14 @@ priv fn collect(cfg: Config, apply: bool) -> Vec<str> needs { Machine } fails { 
     }
     // Pins are tiny and record where a blob came from; keep them.
     for name in if dir("$home/sources")? { names("$home/sources")? } else { [] } {
-        let blob = valid_hash(name) || (name.len == 128 && valid_hash(name[0..64]) && valid_hash(name[64..128]))
+        let blob = valid_hash(name) || (name.len == 128 && std.text.is_char_boundary(name, 64) && valid_hash(name[0..64]) && valid_hash(name[64..128]))
         if blob && !sources.contains(name) { unused.push("sources/$name") }
+    }
+    if dir("$home/peer-trees")? {
+        gc_dir("$home/peer-trees")?
+        for name in names("$home/peer-trees")? {
+            if valid_hash(name) && !trees.contains(name) { unused.push("peer-trees/$name") }
+        }
     }
     if apply {
         for entry in unused { discard(cfg, if entry.contains("/") { "$home/$entry" } else { "$store/$entry" })? }

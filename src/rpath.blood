@@ -33,7 +33,7 @@ priv fn collect_library_dirs(a: Action, refs: Vec<str>, canonical: bool) -> Vec<
 // entries are stripped, DT_RUNPATH becomes DT_RPATH, and ELFs that already
 // satisfy these rules are left byte-for-byte untouched.
 priv fn wire_libraries(a: Action, refs: Vec<str>, result: str) needs { Machine } fails { Problem } {
-    if !std.os.linux() { return }
+    if a.runsOn != "linux-amd64" || !std.os.linux() { return }
     let search = std.text.join(collect_library_dirs(a, refs, false)?, ":")
     let canon = std.text.join(collect_library_dirs(a, refs, true)?, ":")
     let keep = "${store_prefix()}/"
@@ -47,6 +47,7 @@ priv fn wire_libraries(a: Action, refs: Vec<str>, result: str) needs { Machine }
 
 // Refuse outputs that link host userland libraries or non-system system libs.
 priv fn audit_libraries(a: Action, refs: Vec<str>, result: str) needs { Machine } fails { Problem } {
+    if a.runsOn != host_platform()? { fail problem("cannot audit ${a.runsOn} binaries here") }
     if !std.os.linux() && !std.os.macos() { return }
     let search = std.text.join(collect_library_dirs(a, refs, false)?, ":")
     let host = std.text.join(a.hostLibs, ":")

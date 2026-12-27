@@ -1,0 +1,116 @@
+namespace thorn;
+
+// Keep Identity's field order and the omission of the empty toolchain stable.
+// A builder's location and the machine requesting the action never enter the key.
+priv fn policy_for(builder: str) -> str fails { Problem } {
+    if builder == "linux-amd64" { return "thorn:linux-v5" }
+    if builder == "darwin-arm64" { return "thorn:darwin-v5" }
+    if builder == "windows-amd64" { return "thorn:windows-v5" }
+    fail usage("unsupported builder platform: $builder")
+}
+
+priv fn valid_toolchain(value: str) -> bool {
+    let parts = value.split(":")
+    parts.len() == 4 && parts[0] == "clt" && parts[1].ends_with(" sdk") &&
+        parts[1].len == 68 && valid_hash(parts[1][0..64]) &&
+        parts[2].ends_with(".sdk") && !parts[2].contains("/") && valid_hash(parts[3])
+}
+
+priv fn valid_builder(b: PeerBuilder) -> bool {
+    let policy = try { policy_for(b.platform)? } catch { _ => return false }
+    b.policy == policy && valid_hash(b.shell) &&
+        (b.toolchain == "" || (b.platform == "darwin-arm64" && valid_toolchain(b.toolchain)))
+}
+
+priv fn builder_can_script(b: PeerBuilder) -> bool {
+    b.platform != "windows-amd64" && (b.platform != "darwin-arm64" || b.toolchain != "")
+}
+
+priv fn local_builder(cfg: Config) -> PeerBuilder needs { Machine } fails { Problem } {
+    let platform = host_platform()?
+    // A host without a CLT receipt can still serve records and run non-script actions.
+    let toolchain = try { local_toolchain()? } catch { _ => "" }
+    PeerBuilder { platform: platform.clone(), policy: policy_for(platform)?, shell: digest("${cfg.root}/bin")?, toolchain }
+}
+
+priv fn check_input(arg: Arg, count: u64) fails { Problem } {
+    if !clean_arg(arg.text) || arg.input > count || (arg.input != 0 && arg.text != "" && !relative(arg.text)) {
+        fail problem("invalid input reference: ${arg.text}")
+    }
+}
+
+priv fn validate_action(a: Action, inputs: Vec<Dependency>, source: str) fails { Problem } {
+    check(false, a)?
+    if !platforms().contains(a.platform) { fail problem("invalid output platform: ${a.platform}") }
+    if !clean_arg(a.script) || !clean_arg(a.source.git) || !clean_arg(a.source.url) || !clean_arg(a.source.file) {
+        fail problem("invalid source or script")
+    }
+    let local = a.source.local
+    if local != "" && local != "." && (!local.starts_with("./") || !relative(local[2..local.len]) || !clean_arg(local)) {
+        fail problem("invalid source: $local")
+    }
+    if local != "" || a.source.git != "" {
+        if !valid_hash(source) { fail problem("missing source snapshot for ${a.name}") }
+    } else if source != "" { fail problem("unexpected source snapshot") }
+    for dep in inputs {
+        if !store_id(dep.id) || !word(dep.slot) || dep.slot.contains("-") { fail problem("invalid dependency for ${a.name}") }
+    }
+    for tool in a.tools { if tool.input > inputs.len() { fail problem("missing tool input") } }
+    for i in a.deps { if i > inputs.len() { fail problem("invalid dependency input") } }
+    for i in a.libraries { if i > inputs.len() { fail problem("invalid library input") } }
+    for arg in a.argv { check_input(arg, inputs.len())? }
+    for e in a.env { check_input(e.value, inputs.len())? }
+    for f in a.files {
+        if !clean_arg(f.name) { fail problem("invalid file name") }
+        check_input(f.value, inputs.len())?
+    }
+    if a.links.len() != 0 && a.archives.len() == 0 { fail problem("links require archives") }
+    for ar in a.archives {
+        if !clean_arg(ar.url) || !clean_arg(ar.prefix) { fail problem("invalid archive") }
+    }
+    for link in a.links {
+        if !clean_arg(link.name) || !clean_arg(link.value.text) { fail problem("invalid archive link") }
+    }
+}
+
+priv fn make_identity(action: Action, inputs: Vec<Dependency>, source: str, builder: PeerBuilder) -> Identity fails { Problem } {
+    validate_action(action, inputs, source)?
+    if builder.platform != action.runsOn || !valid_builder(builder) { fail problem("incompatible builder for ${action.name}") }
+    if action.script != "" && !builder_can_script(builder) {
+        if builder.platform == "darwin-arm64" {
+            fail fault(.Other, "${action.name} needs Apple's Command Line Tools", "install the Command Line Tools: xcode-select --install")
+        }
+        fail problem("${action.name}: script steps are not supported on ${builder.platform}")
+    }
+    Identity {
+        policy: builder.policy.clone(), action: action.clone(), inputs: inputs.clone(), source: source.clone(),
+        shell: if action.script == "" { "" } else { builder.shell.clone() },
+        toolchain: if action.script == "" { "" } else { builder.toolchain.clone() },
+    }
+}
+
+priv fn identity_id(identity: Identity) -> str {
+    "${sha(std.json.encode(identity))}-${identity.action.name}"
+}
+
+priv fn validate_identity(id: str, identity: Identity) fails { Problem } {
+    let a = identity.action
+    validate_action(a, identity.inputs, identity.source)?
+    if identity.policy != policy_for(a.runsOn)? || id != identity_id(identity) {
+        fail fault(.Integrity, "invalid build identity: $id", "")
+    }
+    if a.script == "" {
+        if identity.shell != "" || identity.toolchain != "" { fail problem("unexpected script fingerprint: $id") }
+    } else {
+        let b = PeerBuilder {
+            platform: a.runsOn.clone(), policy: identity.policy.clone(),
+            shell: identity.shell.clone(), toolchain: identity.toolchain.clone(),
+        }
+        if !valid_builder(b) || !builder_can_script(b) { fail problem("invalid script fingerprint: $id") }
+    }
+}
+
+priv fn matches_builder(identity: Identity, b: PeerBuilder) -> bool {
+    identity.action.runsOn == b.platform && identity.policy == b.policy &&
+        (identity.action.script == "" || (identity.shell == b.shell && identity.toolchain == b.toolchain))
+}

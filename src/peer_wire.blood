@@ -1,0 +1,140 @@
+namespace thorn;
+
+// THP1 keeps control messages small. The transport streams the following
+// blob separately, never into a buffer sized from its advertised length.
+priv struct PeerHeader { json_len: u64, blob_len: u64 }
+
+@derive(std.Json)
+priv struct Envelope {
+    rid: u64
+    @std.Json(rename: "type") kind: str
+    body: std.json.Value
+}
+
+@derive(std.Json)
+priv struct Hello { protocol: u64, version: str }
+@derive(std.Json)
+priv struct Have { records: Vec<str>, trees: Vec<str>, raw: Vec<str> }
+@derive(std.Json)
+priv struct PeerDigest { id: str, digest: str }
+@derive(std.Json)
+priv struct Want { records: Vec<str>, trees: Vec<str>, raw: Vec<str>, present: Vec<PeerDigest> }
+@derive(std.Json)
+priv struct PutSource { kind: str, digest: str, blob: str }
+@derive(std.Json)
+priv struct PeerRecord { record: Record }
+@derive(std.Json)
+priv struct GetRecord { id: str }
+@derive(std.Json)
+priv struct PeerBuild {
+    id: str
+    identity: Identity
+    version: str
+    input_digests: Vec<str>
+    allow_network: bool
+}
+@derive(std.Json)
+priv struct PeerBuilt { id: str, digest: str, reused: bool }
+@derive(std.Json)
+priv struct PeerProgress { update: Progress }
+@derive(std.Json)
+priv struct PeerLog { text: str, truncated: bool }
+@derive(std.Json)
+priv struct PeerError { code: str, problem: Problem }
+
+priv fn protocol_error(message: str) -> Problem {
+    fault(.Integrity, "THP1 protocol: $message", "")
+}
+
+priv fn check_peer_lengths(json_len: u64, blob_len: u64) fails { Problem } {
+    if json_len == 0 || json_len > 1048576 { fail protocol_error("invalid JSON length") }
+    if blob_len > 4294967296 { fail protocol_error("payload exceeds 4 GiB") }
+}
+
+priv fn peer_header(json_len: u64, blob_len: u64) -> std.bytes.Bytes fails { Problem } {
+    check_peer_lengths(json_len, blob_len)?
+    let header = std.bytes.Bytes.with_capacity(16)
+    header.push_str("THP1")
+    header.push_u32_be(json_len.to_u32())
+    header.push_u64_be(blob_len)
+    header
+}
+
+priv fn parse_peer_header(bytes: [u8]) -> PeerHeader fails { Problem } {
+    if bytes.len != 16 || bytes[0] != 'T' || bytes[1] != 'H' || bytes[2] != 'P' || bytes[3] != '1' {
+        fail protocol_error("invalid frame header")
+    }
+    let json_len = std.bytes.load_u32_be(bytes, 4).to_u64()
+    let blob_len = std.bytes.load_u64_be(bytes, 8)
+    check_peer_lengths(json_len, blob_len)?
+    PeerHeader { json_len, blob_len }
+}
+
+// Value retains duplicate keys, including keys equal only after unescaping.
+// Check the entire bounded document before any field lookup or typed decode.
+priv fn unique_peer_fields(value: std.json.Value) fails { Problem } {
+    if value is .Object { keys, values } {
+        let fields: Vec<str> = []
+        for i in 0..keys.len() { fields.push(keys.get(i).clone()) }
+        fields.sort_by_key(|name: str| -> str { name.clone() })
+        for i in 1..fields.len() {
+            if fields[i-1] == fields[i] { fail protocol_error("duplicate JSON field") }
+        }
+        for i in 0..values.len() { unique_peer_fields(values.get(i))? }
+    } else if value is .List { items } {
+        for i in 0..items.len() { unique_peer_fields(items.get(i))? }
+    }
+}
+
+priv fn peer_body<T: std.Json>(msg: Envelope) -> T fails { Problem } {
+    std.json.decode<T>(std.json.encode(msg.body)) ?? fail protocol_error("invalid ${msg.kind} body")
+}
+
+priv fn peer_document(bytes: [u8]) -> Envelope fails { Problem } {
+    // Reject lone UTF-16 escapes instead of silently changing identity strings.
+    let options = std.json.ParseOptions { max_depth: 32, surrogates: .Reject }
+    let parsed = std.json.Doc.parse_bytes_with(bytes, options) ?? fail protocol_error("invalid or too deeply nested JSON")
+    let doc = parsed.to_value()
+    unique_peer_fields(doc)?
+    let rid = field(doc, "rid").as_u64() ?? fail protocol_error("invalid request ID")
+    let kind = prop(doc, "type")
+    let body = field(doc, "body")
+    if doc.len() != 3 || !body.is_object() { fail protocol_error("invalid envelope") }
+    let msg = Envelope { rid, kind, body }
+    match msg.kind {
+        "have" | "want" => {
+            let count = field(msg.body, "records").len() + field(msg.body, "trees").len() + field(msg.body, "raw").len()
+            if msg.kind == "want" { count += field(msg.body, "present").len() }
+            if count > 4096 { fail protocol_error("inventory exceeds 4096 identifiers") }
+        },
+        "log" => {
+            if peer_body<PeerLog>(msg)?.text.len > 8192 { fail protocol_error("log exceeds 8 KiB") }
+        },
+        "stored" => if msg.body.len() != 0 { fail protocol_error("invalid stored body") },
+        "hello" | "hello_ok" | "put_source" | "put_record" | "build" | "built" |
+        "get_record" | "record" | "progress" | "error" => (),
+        _ => fail protocol_error("unknown message type"),
+    }
+    msg
+}
+
+priv fn parse_envelope(bytes: [u8], blob_len: u64) -> Envelope fails { Problem } {
+    check_peer_lengths(bytes.len, blob_len)?
+    let msg = peer_document(bytes)?
+    // Empty raw sources are legitimate. An encoded tree always has a header.
+    let source = msg.kind == "put_source"
+    let record = msg.kind == "put_record" || msg.kind == "record"
+    if blob_len > 0 && !source && !record { fail protocol_error("unexpected binary payload") }
+    if blob_len == 0 && (record || (source && prop(msg.body, "kind") != "raw")) {
+        fail protocol_error("missing binary payload")
+    }
+    msg
+}
+
+// body is a JSON object encoded by the sender, never a quoted JSON string.
+priv fn peer_json(rid: u64, kind: str, body: str) -> str fails { Problem } {
+    let json = "{\"rid\":$rid,\"type\":${std.json.encode(kind)},\"body\":$body}"
+    check_peer_lengths(json.len, 0)?
+    let _ = peer_document(std.bytes.of_str(json).view_of())?
+    json
+}

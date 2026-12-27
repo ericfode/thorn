@@ -1,0 +1,530 @@
+namespace thorn;
+
+priv struct Site {
+    peer: Peer
+    status: PeerStatus
+    present: Vec<PeerDigest> = []
+}
+
+// A complete response or remote error ends the request. An I/O failure while
+// pending leaves a submitted build's outcome unknown.
+priv fn poll_response(mut link: PeerLink, expected: str, wait_ns: u64) -> Option<Incoming> needs { Machine } fails { Problem } {
+    let frame = poll_frame(mut link, wait_ns)? ?? { return .None }
+    let msg = frame.msg
+    if msg.kind == "progress" || msg.kind == "log" {
+        if expected != "built" { fail protocol_error("unexpected peer event") }
+        link.events += 1
+        if link.events > 4096 { fail protocol_error("too many peer events") }
+        let update = if msg.kind == "progress" {
+            peer_body<PeerProgress>(msg)?.update
+        } else {
+            let log = peer_body<PeerLog>(msg)?
+            Progress { phase: .PeerLog, subject: link.name.clone(), message: log.text.clone() }
+        }
+        if update.key != "" && !valid_hash(update.key) { fail protocol_error("invalid progress key") }
+        update.peer = link.name.clone()
+        update.sent_bytes = 0
+        update.received_bytes = 0
+        link.diagnostics += update.message.len + update.subject.len + update.version.len
+        if link.diagnostics > 65536 { fail protocol_error("excessive peer diagnostics") }
+        Events.emit(update)
+        return .None
+    }
+    if msg.kind != expected && msg.kind != "error" { fail protocol_error("unexpected ${msg.kind}, expected $expected") }
+    if msg.kind == "error" {
+        link.pending = false
+        let error = peer_body<PeerError>(msg)?
+        if error.problem.message.len + error.problem.hint.len + error.problem.diagnostic.len + error.problem.step.len + link.diagnostics > 65536 { fail protocol_error("excessive peer diagnostics") }
+        if error.code == "busy" { link.busy = expected == "built"; fail peer_io(link.name, "busy") }
+        let issue = error.problem.clone()
+        if error.code == "protocol" || error.code == "integrity" || error.code == "fingerprint_mismatch" {
+            issue.kind = .Integrity
+        }
+        fail issue
+    }
+    if frame.blob_len == 0 { link.pending = false }
+    .Some { value: frame }
+}
+
+priv fn rpc(mut link: PeerLink, kind: str, body: str, send: str, expected: str, receive: str) -> Envelope needs { Machine } fails { Problem } {
+    send_request(mut link, kind, body, send)?
+    loop {
+        let frame = poll_response(mut link, expected, 100000000)? ?? { continue }
+        if frame.blob_len > 0 {
+            if receive == "" { fail protocol_error("unexpected peer payload") }
+            receive_blob(mut link, receive, frame.blob_len)?
+            link.pending = false
+        }
+        return frame.msg
+    }
+}
+
+priv fn handshake(mut link: PeerLink, peer: Peer) -> PeerStatus needs { Machine } fails { Problem } {
+    let hello = Hello { protocol: 1, version: version() }
+    let reply = rpc(mut link, "hello", std.json.encode(hello), "", "hello_ok", "")?
+    let status = peer_body<PeerStatus>(reply)?
+    status.name = peer.name.clone()
+    if status.protocol != 1 || status.max_jobs == 0 || status.max_jobs > 16 || status.busy > status.max_jobs ||
+        status.builder.platform != peer.platform || !valid_builder(status.builder) ||
+        (status.can_script && !builder_can_script(status.builder)) {
+        fail protocol_error("invalid hello from ${peer.name} (expected ${peer.platform})")
+    }
+    if peer.pin is .Some { value } {
+        if std.json.encode(value) != std.json.encode(status.builder) { fail fault(.Integrity, "builder pin mismatch for ${peer.name}", "") }
+    }
+    status
+}
+
+priv fn probe(peer: Peer, signals: bool) -> PeerStatus needs { Machine } fails { Problem } {
+    let link = connect_peer(peer, signals)?
+    defer { close_peer(move link) }
+    handshake(mut link, peer)?
+}
+
+priv fn confirm_site(mut link: PeerLink, site: Site) -> PeerStatus needs { Machine } fails { Problem } {
+    let status = handshake(mut link, site.peer)?
+    if std.json.encode(status.builder) != std.json.encode(site.status.builder) {
+        fail fault(.Integrity, "builder fingerprint changed for ${site.peer.name}", "")
+    }
+    status
+}
+
+// Offline fingerprints are scoped to the configured alias and the entire
+// endpoint (including its command and environment). Only the hash is stored.
+priv fn fingerprint_file(home: str, p: Peer) -> str {
+    let parts: Vec<str> = [p.name.clone(), p.platform.clone()]
+    match p.endpoint {
+        .Ssh { destination, known_hosts, command } => {
+            parts.push("ssh")
+            parts.push(destination.clone())
+            parts.push(known_hosts.clone())
+            parts.push(std.json.encode(command))
+        },
+        .Process { program, args, env } => {
+            parts.push("process")
+            parts.push(program.clone())
+            parts.push(std.json.encode(args))
+            parts.push(std.json.encode(env))
+        },
+    }
+    "$home/locks/peer-${sha(std.json.encode(parts))}.json"
+}
+
+priv fn remember_builder(home: str, peer: Peer, builder: PeerBuilder) needs { Machine } fails { Problem } {
+    let file = fingerprint_file(home, peer)
+    let body = std.json.encode(builder)
+    if !exists(file)? || read(file)? != body { write(file, body)? }
+}
+
+// Only foreign keys require a handshake before local lookup. Other
+// peers can share one connection for their first hello and batched inventory.
+priv fn builder_sites(cfg: Config, local: PeerBuilder, plan: Plan, needed: Vec<bool>) -> Vec<Site> needs { Machine } fails { Problem } {
+    let sites: Vec<Site> = []
+    if cfg.options.offline { return sites }
+    for p in cfg.options.peers {
+        if p.platform == local.platform { continue }
+        let required = false
+        for i in 0..plan.steps.len() {
+            if needed[i] && plan.steps[i].action.runsOn == p.platform { required = true; break }
+        }
+        if !required { continue }
+        let status = try { probe(p, cfg.options.cancel_on_signal)? } catch {
+            Problem { kind: .Io, message, .. } => { notice(.Miss, p.name, message); continue },
+            other => fail other,
+        }
+        remember_builder(cfg.home, p, status.builder)?
+        sites.push(Site { peer: p.clone(), status })
+    }
+    sites
+}
+
+priv fn choose_builder(cfg: Config, local: PeerBuilder, sites: Vec<Site>, a: Action, shareable: bool) -> PeerBuilder needs { Machine } fails { Problem } {
+    if a.runsOn == local.platform { return local.clone() }
+    let _ = policy_for(a.runsOn)?
+    // Prefer a producer over a relay whose own script fingerprint may
+    // differ from every executor. A relay still serves exact-key hits.
+    for producing in [true, false] {
+        for site in sites {
+            if site.peer.platform != a.runsOn || (a.script != "" && !builder_can_script(site.status.builder)) { continue }
+            if !shareable && !site.peer.allow_private { continue }
+            if producing && (site.peer.cache_only || site.status.cache_only || (a.script != "" && !site.status.can_script) ||
+                (a.network != "" && (!site.peer.allow_network || !site.status.allow_network || cfg.options.github_repo != ""))) { continue }
+            return site.status.builder.clone()
+        }
+    }
+    for p in cfg.options.peers {
+        if p.platform != a.runsOn { continue }
+        if p.pin is .Some { value } { return value.clone() }
+        let path = fingerprint_file(cfg.home, p)
+        if exists(path)? {
+            let b = std.json.decode<PeerBuilder>(read(path)?) ?? fail protocol_error("invalid saved builder")
+            if b.platform != p.platform || !valid_builder(b) { fail protocol_error("invalid saved builder") }
+            return b
+        }
+    }
+    let kind: Fault = if cfg.options.offline { .Offline } else { .NotFound }
+    fail fault(kind, "${a.name}: no ${a.runsOn} builder available (missing builder fingerprint)", "configure a compatible peer or pin its builder descriptor")
+}
+
+priv fn add_unique(mut items: Vec<str>, id: str) {
+    if !items.contains(id) { items.push(id.clone()) }
+}
+
+priv fn known_digest(present: Vec<PeerDigest>, id: str) -> str {
+    for item in present { if item.id == id { return item.digest.clone() } }
+    ""
+}
+
+priv fn inventory_batch(mut link: PeerLink, have: Have, mut result: Want) needs { Machine } fails { Problem } {
+    let reply = rpc(mut link, "have", std.json.encode(have), "", "want", "")?
+    let want = peer_body<Want>(reply)?
+    let seen: Vec<str> = []
+    for item in want.present {
+        if !have.records.contains(item.id) || seen.contains(item.id) || !valid_hash(item.digest) {
+            fail protocol_error("unsolicited or invalid record digest")
+        }
+        seen.push(item.id.clone())
+        result.present.push(item.clone())
+    }
+    for id in want.records {
+        if !have.records.contains(id) || seen.contains(id) { fail protocol_error("unexpected record request") }
+        seen.push(id.clone())
+        result.records.push(id.clone())
+    }
+    if seen.len() != have.records.len() { fail protocol_error("incomplete inventory") }
+    for id in want.trees {
+        if !have.trees.contains(id) || result.trees.contains(id) { fail protocol_error("unexpected tree request") }
+        result.trees.push(id.clone())
+    }
+    for id in want.raw {
+        if !have.raw.contains(id) || result.raw.contains(id) { fail protocol_error("unexpected archive request") }
+        result.raw.push(id.clone())
+    }
+}
+
+priv fn inventory(mut link: PeerLink, have: Have) -> Want needs { Machine } fails { Problem } {
+    let result = Want { records: [], trees: [], raw: [], present: [] }
+    let batch = Have { records: [], trees: [], raw: [] }
+    let count: u64 = 0
+    for i in 0..(have.records.len() + have.trees.len() + have.raw.len()) {
+        if i < have.records.len() { batch.records.push(have.records[i].clone()) }
+        else if i < have.records.len() + have.trees.len() { batch.trees.push(have.trees[i-have.records.len()].clone()) }
+        else { batch.raw.push(have.raw[i-have.records.len()-have.trees.len()].clone()) }
+        count += 1
+        if count == 4096 {
+            inventory_batch(mut link, batch, mut result)?
+            batch = Have { records: [], trees: [], raw: [] }
+            count = 0
+        }
+    }
+    if count > 0 { inventory_batch(mut link, batch, mut result)? }
+    result
+}
+
+priv fn query_site(cfg: Config, peer: Peer, known: Vec<Site>, records: Vec<str>) -> Site needs { Machine } fails { Problem } {
+    let link = connect_peer(peer, cfg.options.cancel_on_signal)?
+    defer { close_peer(move link) }
+    let status = handshake(mut link, peer)?
+    for site in known {
+        if site.peer.name == peer.name && std.json.encode(status.builder) != std.json.encode(site.status.builder) {
+            fail fault(.Integrity, "builder fingerprint changed for ${peer.name}", "")
+        }
+    }
+    remember_builder(cfg.home, peer, status.builder)?
+    let want = inventory(mut link, Have { records: records.clone(), trees: [], raw: [] })?
+    Site { peer: peer.clone(), status, present: want.present }
+}
+
+// Inventory is a disclosure too. A private input taints every descendant.
+priv fn query_sites(cfg: Config, plans: Vec<Option<Candidate>>, needed: Vec<bool>, known: Vec<Site>) -> Vec<Site>
+    needs { Machine } fails { Problem } {
+    let sites: Vec<Site> = []
+    if cfg.options.offline { return sites }
+    for peer in cfg.options.peers {
+        let records: Vec<str> = []
+        for i in 0..plans.len() {
+            if !needed[i] { continue }
+            if plans[i] is .Some { value } {
+                if value.shareable || peer.allow_private { add_unique(mut records, value.id) }
+            }
+        }
+        if records.len() == 0 { continue }
+        let site = try { query_site(cfg, peer, known, records)? } catch {
+            Problem { kind: .Io, message, .. } => { notice(.Miss, peer.name, message); continue },
+            other => fail other,
+        }
+        sites.push(site)
+    }
+    sites
+}
+
+priv fn peer_stage(cfg: Config, c: Candidate) -> str { "${cfg.tmp}/peer-${c.key}" }
+
+priv fn get_record(cfg: Config, mut link: PeerLink, c: Candidate, expected: str) -> str needs { Machine } fails { Problem } {
+    let path = peer_stage(cfg, c)
+    let blob = "$path/download"
+    mkdir(path)?
+    defer { if exists(blob) ?? false { clean(blob) } }
+    let req = GetRecord { id: c.id.clone() }
+    let reply = rpc(mut link, "get_record", std.json.encode(req), "", "record", blob)?
+    let item = peer_body<PeerRecord>(reply)?.record
+    if item.id != c.id || item.digest != expected || std.json.encode(item.identity) != std.json.encode(c.identity) {
+        fail fault(.Integrity, "peer returned a different record for ${c.id}", "")
+    }
+    let dest = "${cfg.home}/store/${c.id}"
+    try { import_peer_record("$path/record", dest, blob, item)? } catch {
+        Problem { message, .. } => fail fault(.Integrity, "rejected peer record ${c.id}: $message", ""),
+    }
+    item.digest
+}
+
+priv fn fetch_from_site(cfg: Config, site: Site, c: Candidate, expected: str) -> str needs { Machine } fails { Problem } {
+    let link = connect_peer(site.peer, cfg.options.cancel_on_signal)?
+    defer { close_peer(move link) }
+    let _ = confirm_site(mut link, site)?
+    get_record(cfg, mut link, c, expected)?
+}
+
+priv fn fetch_peer(cfg: Config, sites: Vec<Site>, c: Candidate) -> str needs { Machine } fails { Problem } {
+    let path = peer_stage(cfg, c)
+    if exists("$path/record")? { return read("$path/record/digest")?.trim() }
+    for site in sites {
+        if !c.shareable && !site.peer.allow_private { continue }
+        let sum = known_digest(site.present, c.id)
+        if sum == "" { continue }
+        try { return fetch_from_site(cfg, site, c, sum)? } catch {
+            Problem { kind: .Io, message, .. } | Problem { kind: .NotFound, message, .. } => notice(.Miss, site.peer.name, message),
+            other => fail other,
+        }
+    }
+    ""
+}
+
+priv fn raw_inputs(a: Action) -> Vec<Archive> {
+    let raw = a.archives.clone()
+    if a.source.url != "" { raw.push(Archive { url: a.source.url.clone(), sha256: a.source.sha256.clone() }) }
+    raw
+}
+
+priv fn upload_record(cfg: Config, mut link: PeerLink, work: str, id: str, expected: str) needs { Machine } fails { Problem } {
+    let blob = "$work/input.tar.zst"
+    defer { if exists(blob) ?? false { clean(blob) } }
+    let record = export_record("${cfg.home}/store/$id", blob)?
+    if record.digest != expected { fail fault(.Integrity, "input changed before upload: $id", "") }
+    let _ = rpc(mut link, "put_record", std.json.encode(PeerRecord { record }), blob, "stored", "")?
+}
+
+priv fn upload_tree(mut link: PeerLink, candidate: Candidate) needs { Machine } fails { Problem } {
+    let blob = "${candidate.work}/tree.tar.zst"
+    defer { if exists(blob) ?? false { clean(blob) } }
+    let sum = Sys.pack(c("${candidate.work}/src")?, c(blob)?) ?? fail problem(Sys.error() ?? "cannot pack source tree")
+    let source = PutSource { kind: "tree", digest: candidate.identity.source.clone(), blob: sum }
+    let _ = rpc(mut link, "put_source", std.json.encode(source), blob, "stored", "")?
+}
+
+// Re-query on the job's own connection. A previous job can have filled (or
+// GC can have removed) an input since the initial plan-wide inventory.
+priv fn prepare_remote(cfg: Config, site: Site, mut link: PeerLink, s: Step, c: Candidate, built: Vec<Built>)
+    -> Option<Built> needs { Machine } fails { Problem } {
+    let status = confirm_site(mut link, site)?
+    let network = site.peer.allow_network && status.allow_network && cfg.options.github_repo == ""
+    if status.cache_only || (s.action.network != "" && !network) || (s.action.script != "" && !status.can_script) {
+        fail peer_io(site.peer.name, "execution unavailable")
+    }
+    if !c.shareable && !site.peer.allow_private { fail problem("private peer transfer denied") }
+    let have = Have { records: [c.id.clone()], trees: [], raw: [] }
+    let sums: Vec<str> = []
+    for i in 0..s.inputs.len() {
+        add_unique(mut have.records, c.identity.inputs[i].id)
+        sums.push(built[s.inputs[i].step].digest.clone())
+    }
+    if c.identity.source != "" { have.trees.push(c.identity.source.clone()) }
+    let raw = raw_inputs(s.action)
+    for ar in raw { add_unique(mut have.raw, ar.sha256) }
+    let want = inventory(mut link, have)?
+    let existing = known_digest(want.present, c.id)
+    if existing != "" { return .Some { value: download_result(cfg, mut link, s, c, existing, true)? } }
+    mkdir(c.work)?
+    let uploaded: Vec<str> = []
+    for i in 0..c.identity.inputs.len() {
+        let dep = c.identity.inputs[i]
+        if want.records.contains(dep.id) {
+            if !uploaded.contains(dep.id) {
+                upload_record(cfg, mut link, c.work, dep.id, sums[i])?
+                uploaded.push(dep.id.clone())
+            }
+        } else if known_digest(want.present, dep.id) != sums[i] {
+            fail fault(.Integrity, "peer holds a conflicting input: ${dep.id}", "")
+        }
+    }
+    if want.trees.len() > 0 { upload_tree(mut link, c)? }
+    // A peer may fetch pinned archives itself only with both permissions.
+    // Credentials for private assets always stay on the coordinator.
+    if !network {
+        for hash in want.raw {
+            for ar in raw {
+                if ar.sha256 != hash { continue }
+                let path = fetch(cfg, ar.url, hash)?
+                let source = PutSource { kind: "raw", digest: hash.clone(), blob: hash.clone() }
+                let _ = rpc(mut link, "put_source", std.json.encode(source), path, "stored", "")?
+                break
+            }
+        }
+    }
+    let request = PeerBuild {
+        id: c.id.clone(), identity: c.identity.clone(), version: s.version.clone(),
+        input_digests: sums, allow_network: network,
+    }
+    send_request(mut link, "build", std.json.encode(request), "")?
+    .None
+}
+
+priv fn download_result(cfg: Config, mut link: PeerLink, s: Step, c: Candidate, sum: str, reused: bool)
+    -> Built needs { Machine } fails { Problem } {
+    let verified = get_record(cfg, mut link, c, sum)?
+    accept_hit(cfg, s, c, Hit { path: "${peer_stage(cfg, c)}/record", sum: verified }, reused)?
+}
+
+// A lost acknowledgement does not authorize a second execution. Reconnect
+// once to check for a verified publication, even for a network-enabled action.
+priv fn reconcile(cfg: Config, site: Site, s: Step, c: Candidate) -> Built needs { Machine } fails { Problem } {
+    let link = connect_peer(site.peer, cfg.options.cancel_on_signal)?
+    defer { close_peer(move link) }
+    let _ = confirm_site(mut link, site)?
+    let want = inventory(mut link, Have { records: [c.id.clone()], trees: [], raw: [] })?
+    let sum = known_digest(want.present, c.id)
+    if sum == "" {
+        fail fault(.Io, "peer ${site.peer.name} disconnected; outcome unknown for ${c.id}", "check the peer before retrying")
+    }
+    download_result(cfg, mut link, s, c, sum, true)?
+}
+
+priv fn remote_ready(cfg: Config, site: Site, mut link: PeerLink, s: Step, c: Candidate)
+    -> Option<Built> needs { Machine } fails { Problem } {
+    let reply = try { poll_response(mut link, "built", 2000000)? } catch {
+        err => {
+            if err.kind is .Io && link.pending { return .Some { value: reconcile(cfg, site, s, c)? } }
+            fail err
+        },
+    }
+    let frame = reply ?? { return .None }
+    let result = peer_body<PeerBuilt>(frame.msg)?
+    if result.id != c.id || !valid_hash(result.digest) { fail protocol_error("invalid build result") }
+    .Some { value: download_result(cfg, mut link, s, c, result.digest, result.reused)? }
+}
+
+priv fn can_dispatch(cfg: Config, site: Site, c: Candidate) -> bool {
+    if site.peer.cache_only || site.status.cache_only || (!c.shareable && !site.peer.allow_private) { return false }
+    if c.identity.action.network != "" && (!site.peer.allow_network || !site.status.allow_network || cfg.options.github_repo != "") { return false }
+    if c.identity.action.script != "" && !site.status.can_script { return false }
+    matches_builder(c.identity, site.status.builder)
+}
+
+priv fn choose_site(cfg: Config, sites: Vec<Site>, c: Candidate, active: Vec<u64>, tried: Vec<u64>) -> Option<u64> {
+    let best: Option<u64> = .None
+    let score: u64 = 0
+    for i in 0..sites.len() {
+        let site = sites[i]
+        if tried.contains(i) || !can_dispatch(cfg, site, c) { continue }
+        if active[i] >= site.peer.max_jobs || active[i] >= site.status.max_jobs { continue }
+        let hits: u64 = if site.status.busy < site.status.max_jobs { 1 } else { 0 }
+        for dep in c.identity.inputs { if known_digest(site.present, dep.id) != "" { hits += 2 } }
+        if best is .None || hits > score { best = .Some { value: i }; score = hits }
+    }
+    best
+}
+
+priv struct Pending { index: u64, site: u64, link: PeerLink, done: bool = false }
+
+// Each wave owns all its linear IoChild handles. An error in any job aborts
+// and reaps every pending sibling before control can return to local workers.
+priv fn remote_wave(cfg: Config, p: Plan, plans: Vec<Option<Candidate>>, ready: Vec<u64>, mut sites: Vec<Site>,
+    mut tried: Vec<Vec<u64>>, mut built: Vec<Built>) -> bool needs { Machine } fails { Problem } {
+    let jobs: Vec<Pending> = []
+    defer { jobs.drain_with(|move job: Pending| { close_peer(move job.link) }) }
+    let active: Vec<u64> = []
+    for _ in sites { active.push(0) }
+    let attempted = false
+    for at in 0..ready.len() {
+        let i = ready[at]
+        if built[i].dest != "" { continue }
+        let c = plans[i].clone() ?? fail problem("missing remote candidate")
+        let j = choose_site(cfg, sites, c, active, tried[at]) ?? { continue }
+        attempted = true
+        tried[at].push(j)
+        let site = sites[j]
+        let link = try { connect_peer(site.peer, cfg.options.cancel_on_signal)? } catch {
+            Problem { kind: .Io, message, .. } => { notice(.Miss, site.peer.name, message); continue },
+            other => fail other,
+        }
+        let k = jobs.len()
+        jobs.push(Pending { index: i, site: j, link: move link })
+        let result = try { prepare_remote(cfg, site, mut jobs[k].link, p.steps[i], c, built)? } catch {
+            Problem { kind: .Io, message, .. } => {
+                jobs[k].done = true
+                notice(.Miss, site.peer.name, message)
+                continue
+            },
+            other => fail other,
+        }
+        if result is .Some { value } { jobs[k].done = true; built[i] = value.clone() }
+        else { active[j] += 1 }
+    }
+    loop {
+        let waiting = false
+        for k in 0..jobs.len() {
+            if jobs[k].done { continue }
+            let i = jobs[k].index
+            let j = jobs[k].site
+            // Borrow the plan instead of copying a script on each timeout.
+            let result = try {
+                if plans[i] is .Some { value } { remote_ready(cfg, sites[j], mut jobs[k].link, p.steps[i], value)? }
+                else { fail problem("missing remote candidate") }
+            } catch {
+                err => {
+                    if jobs[k].link.busy {
+                        jobs[k].done = true
+                        notice(.Miss, sites[j].peer.name, err.message)
+                        continue
+                    }
+                    let issue = err.clone()
+                    issue.step = step_label(p.steps[i])
+                    fail issue
+                },
+            }
+            if result is .Some { value } {
+                built[i] = value.clone()
+                sites[j].present.push(PeerDigest { id: leaf(parent(value.dest)), digest: value.digest.clone() })
+                jobs[k].done = true
+            } else { waiting = true }
+        }
+        if !waiting { break }
+    }
+    attempted
+}
+
+priv fn dispatch_batch(cfg: Config, local: PeerBuilder, p: Plan, plans: Vec<Option<Candidate>>, ready: Vec<u64>,
+    mut sites: Vec<Site>, mut built: Vec<Built>) -> Vec<u64> needs { Machine } fails { Problem } {
+    let remote: Vec<u64> = []
+    let tried: Vec<Vec<u64>> = []
+    for i in ready {
+        if cfg.options.prefer_peer || p.steps[i].action.runsOn != local.platform {
+            remote.push(i)
+            tried.push([])
+        }
+    }
+    if remote.len() != 0 {
+        while remote_wave(cfg, p, plans, remote, mut sites, mut tried, mut built)? { () }
+    }
+    let native: Vec<u64> = []
+    for i in ready {
+        if built[i].dest != "" { continue }
+        let a = p.steps[i].action
+        if a.runsOn != local.platform {
+            let kind: Fault = if cfg.options.offline { .Offline } else { .NotFound }
+            fail fault(kind, "${a.name}: no available ${a.runsOn} builder", "check peer capacity, fingerprint, privacy and network permissions")
+        }
+        native.push(i)
+    }
+    native
+}

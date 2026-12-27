@@ -31,6 +31,8 @@ pub struct Options {
     cores: u64 = 1
     cancel_on_signal: bool = false
     helper: str = ""
+    peers: Vec<Peer> = []
+    prefer_peer: bool = false
 }
 
 pub struct Mirror { prefix: str, replacement: str }
@@ -82,7 +84,7 @@ pub struct PackageInfo {
 /// report how a step was satisfied. Miss and Warning explain themselves in
 /// message. Waiting means another process holds the store lock.
 @derive(std.Json, Copy)
-pub enum Phase { Resolve, Check, Fetch, Download, Build, Unpack, Compose, Reuse, Restored, Restore, Pack, Miss, Warning, Waiting }
+pub enum Phase { Resolve, Check, Fetch, Download, Build, Unpack, Compose, Reuse, Restored, Restore, Pack, Miss, Warning, Waiting, Transfer, PeerLog }
 @derive(std.Json)
 pub struct Progress {
     phase: Phase
@@ -92,6 +94,9 @@ pub struct Progress {
     position: u64 = 0
     total: u64 = 0
     message: str = ""
+    peer: str = ""
+    sent_bytes: u64 = 0
+    received_bytes: u64 = 0
 }
 pub service Events { fn emit(update: Progress); }
 pub layer Silent: Events { fn emit(update: Progress) { () } }
@@ -144,13 +149,14 @@ pub fn open(options: Options) -> Engine needs { Machine } fails { Problem } {
     if opts.bin != "" && !is_absolute(opts.bin) { fail usage("expected absolute bin directory") }
     if opts.helper != "" && !is_absolute(opts.helper) { fail usage("expected absolute sandbox helper path") }
     if opts.cores == 0 || opts.cores > 16 { fail usage("expected between 1 and 16 cores") }
+    validate_peers(opts.peers)?
     if opts.github_repo != "" {
         let parts = opts.github_repo.split("/")
         if parts.len() != 2 || !github_name(parts[0], false) || !github_name(parts[1], true) { fail usage("expected GitHub owner/repository") }
     }
     mkdir(opts.home)?
     opts.home = absolute(opts.home)?
-    for d in ["store", "sources", "tmp", "git", "recipes"] { mkdir("${opts.home}/$d")? }
+    for d in ["store", "sources", "tmp", "git", "recipes", "locks", "peer-trees"] { mkdir("${opts.home}/$d")? }
     if opts.registry != "" { opts.registry = absolute(normalize_path(opts.registry))? }
     Engine { options: opts }
 }
@@ -207,15 +213,12 @@ pub fn Engine.build(engine: Engine, target: Target) -> Build needs { Machine } f
 
 /// Prepare a PATH for the host to use; never replace the calling process.
 pub fn Engine.environment(engine: Engine, target: Target) -> Environment needs { Machine } fails { Problem } {
-    check_target(target)?
-    if target.platform != "" && target.platform != host_platform()? {
-        fail usage("cannot run ${target.platform} commands on this host")
-    }
+    check_run_target(target)?
     let run = begin(engine)?
     defer { finish(run) }
     let cfg = run.cfg.clone()
     cfg.launch = true
-    let build = build_resolved(resolve(cfg, target, false)?)?
+    let build = build_for_activation(resolve(cfg, target, false)?)?
     let dirs = command_dirs(build)?
     dirs.push("${run.cfg.root}/bin")
     Environment { build, directories: dirs }
@@ -229,7 +232,7 @@ pub fn Engine.install(engine: Engine, packages: Vec<str>) -> Vec<Change> needs {
     defer { finish(run) }
     let target = Target { packages: packages.clone(), directory: run.cfg.tmp.clone() }
     let resolution = resolve(run.cfg, target, false)?
-    let build = build_resolved(resolution)?
+    let build = build_for_activation(resolution)?
     let specs: Vec<str> = []
     for p in packages {
         let version = prop(resolution.resolved, "root:$p")
@@ -245,7 +248,7 @@ pub fn Engine.sync(engine: Engine, target: Target) -> Vec<Change> needs { Machin
     let run = begin(engine)?
     defer { finish(run) }
     let resolution = resolve(run.cfg, target, true)?
-    let build = build_resolved(resolution)?
+    let build = build_for_activation(resolution)?
     sync_profile(run.cfg, resolution.plan, root_paths(build))?
 }
 

@@ -69,3 +69,17 @@ priv fn lock_fetches(r: Resolution, others: Vec<Step>) needs { Machine } fails {
         }
     }
 }
+
+// Local executions, peer results and every cache shortcut use this same path.
+// Only the coordinator owns project pins and the result's fetch key.
+priv fn finish_step(cfg: Config, s: Step, candidate: Candidate, sum: str, reused: bool) -> Built needs { Machine } fails { Problem } {
+    let fetch = ""
+    if s.action.network != "" {
+        fetch = fetch_key(s, candidate.identity.source)
+        check_fetch(cfg, s, fetch, sum)?
+    }
+    Built {
+        dest: "${cfg.home}/store/${candidate.id}/files", outputs: s.action.outputs.clone(),
+        digest: sum.clone(), reused, fetch,
+    }
+}

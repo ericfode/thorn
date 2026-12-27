@@ -74,6 +74,11 @@ priv fn profile(cfg: Config, edit: ProfileEdit, packages: Vec<str>, outputs: Vec
             remove("$stage/outputs/$name")?
         } else if edit is .Uninstall { fail fault(.NotInstalled, "$name is not installed", "see installed packages with thorn list") }
     }
+    // An incremental edit also reactivates every retained profile entry.
+    // Check after removals so a bad entry can be uninstalled or replaced.
+    if edit is .Install || edit is .Uninstall {
+        for item in installed_in(stage)? { check_active_output(cfg.home, item.path)? }
+    }
     if installing {
         for i in 0..outputs.len() {
             let out = outputs[i]

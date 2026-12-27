@@ -8,6 +8,52 @@ pub struct Launch {
     command: str
 }
 
+priv fn check_run_target(target: Target) needs { std.sys.Env } fails { Problem } {
+    check_target(target)?
+    if target.platform != "" && target.platform != host_platform()? {
+        fail fault(.Usage, "cannot run ${target.platform} commands on this host", "use thorn pack to export this build to a compatible host")
+    }
+}
+
+// The target is only a default. A recipe can import a root for another
+// platform or use a cross compiler with a foreign builder namespace.
+priv fn check_activation(action: Action, host: str) fails { Problem } {
+    let hint = "use thorn pack to export this build to a compatible host"
+    if action.platform != host {
+        fail fault(.Usage, "cannot run ${action.name} for ${action.platform} on $host", hint)
+    }
+    if action.runsOn != host {
+        fail fault(.Usage, "cannot run canonical-only ${action.name} built on ${action.runsOn} on $host", hint)
+    }
+}
+
+// Also used for history and warm launches, where there is no resolved plan.
+priv fn check_active_output(home: str, out: str) needs { Machine } fails { Problem } {
+    let record = parent(parent(out))
+    let id = leaf(record)
+    let slot = leaf(out)
+    if !store_id(id) || !word(slot) || out != "$home/store/$id/files/$slot" {
+        fail problem("invalid store output: $out")
+    }
+    let action = load_identity(record)?.action
+    check_activation(action, host_platform()?)?
+    if exists("$record/canonical-only")? {
+        fail fault(.Usage, "cannot run canonical-only record: ${action.name}", "use thorn pack to export this build to a compatible host")
+    }
+    if !action.outputs.contains(slot) || !dir(out)? { fail problem("missing output $slot in $record") }
+}
+
+priv fn build_for_activation(r: Resolution) -> Build needs { Machine } fails { Problem } {
+    let host = host_platform()?
+    for root in r.plan.roots {
+        if root >= r.plan.steps.len() { fail problem("unknown root") }
+        check_activation(r.plan.steps[root].action, host)?
+    }
+    let build = build_resolved(r)?
+    for root in build.roots { check_active_output(r.cfg.home, root.path)? }
+    build
+}
+
 @derive(std.Json)
 priv struct LaunchCache {
     version: u64
@@ -61,6 +107,8 @@ priv fn launch_registry(home: str, root: str, opts: Options) -> Option<str> need
 
 priv fn launch_key(engine: Engine, target: Target, program: str, home: str) -> Option<str> needs { Machine } {
     let opts = engine.options
+    // The launch cache has no authenticated peer fingerprint.
+    if opts.peers.len() != 0 { return .None }
     if target.packages.len() == 0 || target.recipe != "" || target.platform != "" { return .None }
     let assets = Sys.assets() ?? ""
     let root = "$home/runtime/$assets"
@@ -78,7 +126,7 @@ priv fn launch_key(engine: Engine, target: Target, program: str, home: str) -> O
         mirror_key = "$mirror_key${std.json.encode(mirror.prefix)}:${std.json.encode(mirror.replacement)};"
     }
     let request = std.text.join(target.packages, "\n")
-    let key = sha("thorn-launch-v1\n$registry\n$platform\n$request\n$program\n$lock_sum\n$assets\n${opts.github_repo}\n$mirror_key")
+    let key = sha("thorn-launch-v2\n$registry\n$platform\n$request\n$program\n$lock_sum\n$assets\n${opts.github_repo}\n$mirror_key")
     .Some { value: key }
 }
 
@@ -115,21 +163,36 @@ priv fn launch_records(home: str, id: str, mut out: Vec<str>) needs { Machine } 
     for dep in refs { launch_records(home, dep, mut out) }
 }
 
-priv fn read_launch(home: str, key: str) -> Option<LaunchCache> needs { Machine } {
+priv fn read_launch(home: str, key: str) -> Option<LaunchCache> needs { Machine } fails { Problem } {
     let file = "$home/launch/$key.json"
     if !(exists(file) ?? false) { return .None }
     let body = try { read(file)? } catch { _ => return .None }
     let entry = try { std.json.decode<LaunchCache>(body)? } catch { _ => return .None }
-    if entry.version != 1 || entry.command == "" { return .None }
+    if entry.version != 2 || entry.command == "" || entry.build.roots.len() == 0 { return .None }
+    let dirs: Vec<str> = []
+    for root in entry.build.roots {
+        if !entry.records.contains(leaf(parent(parent(root.path)))) { return .None }
+        try { check_active_output(home, root.path)? } catch {
+            err => {
+                if err.kind is .Usage { fail err }
+                return .None
+            },
+        }
+        let bin = "${root.path}/bin"
+        if !dirs.contains(bin) { dirs.push(bin) }
+    }
+    dirs.push("$home/runtime/${Sys.assets() ?? ""}/bin")
+    if dirs.len() != entry.directories.len() { return .None }
+    for i in 0..dirs.len() { if dirs[i] != entry.directories[i] { return .None } }
     let stamp = launch_stamp(entry.executable.clone()) ?? { return .None }
     if stamp != entry.stamp { return .None }
-    let path = try { c(entry.executable.clone())? } catch { _ => return .None }
-    if Sys.executable(path) == 0 { return .None }
+    let path = launch_executable(dirs, entry.command) ?? { return .None }
+    if path != entry.executable { return .None }
     for folder in entry.directories {
         if !(dir(folder) ?? false) { return .None }
     }
     for id in entry.records {
-        if !(dir("$home/store/$id") ?? false) { return .None }
+        if !store_id(id) || !(dir("$home/store/$id") ?? false) { return .None }
     }
     .Some { value: entry }
 }
@@ -153,7 +216,7 @@ priv fn remember_launch(home: str, key: str, build: Build, directories: Vec<str>
         built: 0, reused: records.len(),
     }
     let entry = LaunchCache {
-        version: 1, command: command.clone(), executable, stamp,
+        version: 2, command: command.clone(), executable, stamp,
         directories: directories.clone(), records, build: cached,
     }
     let body = std.json.encode(entry)
@@ -165,23 +228,20 @@ priv fn remember_launch(home: str, key: str, build: Build, directories: Vec<str>
 /// resolution scratch files, and record hashing when the cached launch is
 /// still valid.
 pub fn Engine.launch(engine: Engine, target: Target, command: str) -> Launch needs { Machine } fails { Problem } {
-    check_target(target)?
+    check_run_target(target)?
     let home = engine.options.home
     let key = launch_key(engine, target, command.clone(), home)
     if key is .Some { value } {
-        if read_launch(home, value) is .Some { value } {
+        if read_launch(home, value)? is .Some { value } {
             let entry = value
             return Launch { build: entry.build, directories: entry.directories, command: entry.command }
         }
-    }
-    if target.platform != "" && target.platform != host_platform()? {
-        fail usage("cannot run ${target.platform} commands on this host")
     }
     let run = begin(engine)?
     defer { finish(run) }
     let cfg = run.cfg.clone()
     cfg.launch = true
-    let build = build_resolved(resolve(cfg, target.clone(), false)?)?
+    let build = build_for_activation(resolve(cfg, target.clone(), false)?)?
     let dirs = command_dirs(build.clone())?
     dirs.push("${run.cfg.root}/bin")
     let resolved = if command == "" {

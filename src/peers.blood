@@ -1,0 +1,128 @@
+namespace thorn;
+
+/// The part of an execution site that can affect a v5 store key.
+@derive(std.Json)
+pub struct PeerBuilder {
+    platform: str
+    policy: str
+    shell: str
+    toolchain: str
+}
+
+/// Endpoints are host configuration. Process.env replaces the entire child environment.
+pub enum PeerEndpoint {
+    Ssh { destination: str, known_hosts: str = "", command: Vec<str> = [] },
+    Process { program: str, args: Vec<str>, env: Vec<str> },
+}
+
+pub struct Peer {
+    name: str
+    platform: str
+    endpoint: PeerEndpoint
+    max_jobs: u64 = 1
+    cache_only: bool = false
+    allow_private: bool = false
+    allow_network: bool = false
+    pin: Option<PeerBuilder> = .None
+}
+
+pub struct ServeOptions {
+    max_jobs: u64 = 1
+    cache_only: bool = false
+    allow_network: bool = false
+}
+
+@derive(std.Json)
+pub struct PeerStatus {
+    name: str
+    protocol: u64
+    version: str
+    builder: PeerBuilder
+    max_jobs: u64
+    busy: u64
+    cache_only: bool
+    allow_network: bool
+    can_script: bool
+}
+
+pub fn Engine.probe_peer(engine: Engine, name: str) -> PeerStatus needs { Machine } fails { Problem } {
+    for peer in engine.options.peers {
+        if peer.name == name {
+            if engine.options.offline { fail fault(.Offline, "offline: cannot probe $name", "") }
+            let prior = guard_peer_signals(engine.options)?
+            defer { unguard_peer_signals(engine.options, mut prior) }
+            let status = probe(peer, engine.options.cancel_on_signal)?
+            remember_builder(engine.options.home, peer, status.builder)?
+            return status
+        }
+    }
+    fail fault(.NotFound, "unknown peer: $name", "")
+}
+
+/// Serve a single THP1 byte stream. Reserve the host's stdin and stdout for RPC.
+pub fn Engine.serve(engine: Engine, options: ServeOptions) needs { Machine } fails { Problem } {
+    check_peer_jobs(options.max_jobs)?
+    provide { Silent } { serve_stdio(engine, options)? }
+}
+
+priv fn check_peer_jobs(jobs: u64) fails { Problem } {
+    if jobs == 0 || jobs > 16 { fail usage("expected peer max_jobs between 1 and 16") }
+}
+
+priv fn clean_arg(value: str) -> bool {
+    for i in 0..value.len { if value.byte(i) == 0 { return false } }
+    true
+}
+
+// SSH passes the remote command to a shell. Restrict configured words so
+// quoting, expansion and option parsing cannot change their interpretation.
+priv fn ssh_word(value: str, extra: str) -> bool {
+    if value == "" { return false }
+    for i in 0..value.len {
+        let b = value.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { continue }
+        let allowed = false
+        for j in 0..extra.len { if b == extra.byte(j) { allowed = true } }
+        if !allowed { return false }
+    }
+    true
+}
+
+priv fn validate_peers(peers: Vec<Peer>) fails { Problem } {
+    let names: Vec<str> = []
+    for p in peers {
+        if !word(p.name) || names.contains(p.name) { fail usage("invalid or duplicate peer: ${p.name}") }
+        names.push(p.name.clone())
+        check_peer_jobs(p.max_jobs)?
+        let _ = policy_for(p.platform)?
+        if p.pin is .Some { value } {
+            if value.platform != p.platform || !valid_builder(value) { fail usage("invalid builder pin for ${p.name}") }
+        }
+        match p.endpoint {
+            .Ssh { destination, known_hosts, command } => {
+                if destination.starts_with("-") || !ssh_word(destination, "@._-:[]") {
+                    fail usage("invalid SSH destination for ${p.name}")
+                }
+                if known_hosts != "" && (!is_absolute(known_hosts) || !clean_arg(known_hosts) ||
+                    known_hosts.contains("\n") || known_hosts.contains("\r") || known_hosts.contains("\"")) {
+                    fail usage("expected absolute known_hosts path for ${p.name}")
+                }
+                for arg in command {
+                    if !ssh_word(arg, "/._-=+:@") { fail usage("invalid SSH command for ${p.name}") }
+                }
+            },
+            .Process { program, args, env } => {
+                if !is_absolute(program) || !clean_arg(program) { fail usage("expected absolute peer program for ${p.name}") }
+                for arg in args { if !clean_arg(arg) { fail usage("invalid peer argument") } }
+                let keys: Vec<str> = []
+                for entry in env {
+                    let parts = entry.splitn("=", 2)
+                    if parts.len() != 2 || !word(parts[0]) || !clean_arg(entry) || keys.contains(parts[0]) {
+                        fail usage("expected unique KEY=VALUE peer environment entries")
+                    }
+                    keys.push(parts[0].clone())
+                }
+            },
+        }
+    }
+}

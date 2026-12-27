@@ -60,9 +60,26 @@ priv fn begin(engine: Engine) -> Session needs { Machine } fails { Problem } { o
 priv fn begin_read(engine: Engine) -> Session needs { Machine } fails { Problem } { open_session(engine, true)? }
 
 priv fn open_session(engine: Engine, shared: bool) -> Session needs { Machine } fails { Problem } {
-    let opts = engine.options
+    let fd = store_lock("${engine.options.home}/lock", shared)?
+    locked_session(engine.options, fd, shared)?
+}
+
+// A server must never queue behind a coordinator which may itself be
+// waiting for us. Only active store work shares the GC/sweep barrier.
+priv fn begin_peer(engine: Engine) -> Option<Session> needs { Machine } fails { Problem } {
+    let opts = engine.options.clone()
+    opts.peers = []
+    opts.prefer_peer = false
+    opts.cache = false
+    opts.github_repo = ""
+    let fd = Sys.lock(c("${opts.home}/lock")?, 3)
+    if fd == -2 { return .None }
+    ok(fd)?
+    .Some { value: locked_session(opts, fd, true)? }
+}
+
+priv fn locked_session(opts: Options, fd: i32, shared: bool) -> Session needs { Machine } fails { Problem } {
     let home = opts.home
-    let fd = store_lock("$home/lock", shared)?
     let ready = false
     let tmp = ""
     defer {

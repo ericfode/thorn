@@ -147,6 +147,16 @@ priv fn temp(home: str) -> str needs { Machine } fails { Problem } {
 priv fn sweep(home: str) needs { Machine } fails { Problem } {
     for name in names("$home/tmp")? {
         if name.starts_with("run-") { clean("$home/tmp/$name") }
+        // RPC payloads transfer outside the shared store barrier. A lease
+        // distinguishes a disconnected process from a live upload.
+        let path = "$home/tmp/$name"
+        if name.starts_with("rpc-") && dir(path)? && exists("$path/lease")? {
+            let fd = Sys.lock(c("$path/lease")?, 2)
+            if fd >= 0 {
+                casket.close_fd(fd)
+                clean(path)
+            }
+        }
     }
 }
 

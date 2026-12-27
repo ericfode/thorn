@@ -10,7 +10,7 @@ priv fn download(cfg: Config, url: str, path: str) needs { Machine } fails { Pro
 priv fn fetch(cfg: Config, url: str, sum: str) -> str needs { Machine } fails { Problem } {
     if !valid_hash(sum) { fail problem("invalid digest for $url") }
     let blob = "${cfg.home}/sources/$sum"
-    let fd = step_lock("${cfg.tmp}/source-$sum")?
+    let fd = step_lock("${cfg.home}/locks/source-$sum")?
     defer { casket.close_fd(fd) }
     if exists(blob)? && file_hash(blob)? != sum {
         notice(.Warning, leaf(url), "downloading again: corrupt source $sum")
@@ -66,3 +66,6 @@ priv fn stage_source(cfg: Config, src: Source, dest: str) needs { Machine } fail
         unpack(blob, dest, if src.strip == 0 { Layout.Plain } else { Layout.Strip })?
     }
 }
+
+
+priv fn peer_tree(cfg: Config, sum: str) -> str { "${cfg.home}/peer-trees/$sum" }

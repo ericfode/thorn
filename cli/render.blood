@@ -29,6 +29,7 @@ priv layer Renderer: thorn.Events needs { thorn.Runtime, Console } {
         let run = Console.run_mode() != 0
         Console.pulse(0)
         match update.phase {
+            .Transfer | .PeerLog => (),
             .Warning => log("thorn: ${update.message}"),
             .Miss => if verbose { log("cache miss: $detail: ${update.message}") },
             .Waiting => progress("waiting","for another Thorn process to release the store lock"),
