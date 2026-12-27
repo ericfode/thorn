@@ -161,7 +161,9 @@ static int win_hardlink(const char *src, const char *dst) {
     return ok ? 0 : fail("tool file conflict: %s (Win32 %lu)", dst, (unsigned long)e);
 }
 
-static int win_walk_entry(const char *src, const char *dst, const char *rel, int op, struct archive *out) {
+static int win_walk_entry(const char *src, const char *dst, const char *rel, int op, struct archive *out, const char *patterns) {
+    if ((op == COPY || op == SOURCE) && source_excluded(rel, patterns))
+        return 0;
     DWORD attr = win_attrs_utf8(src);
     if (attr == INVALID_FILE_ATTRIBUTES) {
         DWORD e = GetLastError();
@@ -190,7 +192,7 @@ static int win_walk_entry(const char *src, const char *dst, const char *rel, int
                     rc = fail("path too long");
                     break;
                 }
-                rc = win_walk_entry(child, "", "", REMOVE, out);
+                rc = win_walk_entry(child, "", "", REMOVE, out, patterns);
             }
             win_names_free(&names);
             if (rc)
@@ -206,8 +208,6 @@ static int win_walk_entry(const char *src, const char *dst, const char *rel, int
         free(w);
         return ok ? 0 : fail("remove %s: Win32 %lu", src, (unsigned long)e);
     }
-    if ((op == COPY || op == SOURCE) && !strcmp(rel, ".git"))
-        return 0;
     if (op == PACK || op == SOURCE) {
         if (*rel) {
             struct archive_entry *e = archive_entry_new();
@@ -272,7 +272,7 @@ static int win_walk_entry(const char *src, const char *dst, const char *rel, int
                     rc = fail("path too long");
                     break;
                 }
-                rc = win_walk_entry(child_src, dst, child_rel, op, out);
+                rc = win_walk_entry(child_src, dst, child_rel, op, out, patterns);
             }
             win_names_free(&names);
             return rc;
@@ -304,7 +304,7 @@ static int win_walk_entry(const char *src, const char *dst, const char *rel, int
                 rc = fail("path too long");
                 break;
             }
-            rc = win_walk_entry(child_src, dst, child_rel, op, out);
+            rc = win_walk_entry(child_src, dst, child_rel, op, out, patterns);
         }
         win_names_free(&names);
         return rc;
@@ -319,6 +319,6 @@ static int win_walk_entry(const char *src, const char *dst, const char *rel, int
     return win_file_copy(src, to);
 }
 
-static int walk(const char *src, const char *dst, int op, struct archive *out) {
-    return win_walk_entry(src, dst, "", op, out);
+static int walk(const char *src, const char *dst, int op, struct archive *out, const char *patterns) {
+    return win_walk_entry(src, dst, "", op, out, patterns);
 }

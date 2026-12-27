@@ -30,7 +30,9 @@ priv fn verify_locked(path: str) -> str needs { Machine } fails { Problem } {
     check_output_tree("$path/files", identity.action.outputs)?
     let relocated = exists("$path/portable")?
     if relocated { check_output_tree("$path/portable", identity.action.outputs)? }
-    let got = digest(canonical(path)?)?
+    let files = canonical(path)?
+    verify_check(files, identity.action)?
+    let got = digest(files)?
     if got != record_text("$path/digest")?.trim() { fail fault(.Integrity, "cache verification failed: $path", "") }
     let foreign = canonical_only(identity)?
     if foreign != exists("$path/canonical-only")? || (foreign && (relocated || exists("$path/runtime")? || record_text("$path/canonical-only")? != got)) {

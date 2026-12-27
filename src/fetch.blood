@@ -50,7 +50,7 @@ priv fn lock_fetches(r: Resolution, others: Vec<Step>) needs { Machine } fails {
     let cfg = r.cfg
     let roots: Vec<u64> = []
     for i in 0..r.plan.steps.len() {
-        if r.plan.steps[i].action.network != "" { roots.push(i) }
+        if r.plan.steps[i].action.network != "" && !r.plan.checks.contains(i) { roots.push(i) }
     }
     if roots.len() > 0 {
         let built = schedule(cfg, r.modules, Plan { steps: r.plan.steps.clone(), roots: roots.clone() })?
@@ -81,7 +81,7 @@ priv fn lock_fetches(r: Resolution, others: Vec<Step>) needs { Machine } fails {
 // Only the coordinator owns project pins and the result's fetch key.
 priv fn finish_step(cfg: Config, s: Step, candidate: Candidate, sum: str, reused: bool) -> Built needs { Machine } fails { Problem } {
     let fetch = ""
-    if s.action.network != "" {
+    if s.action.network != "" && !is_check(candidate.identity.action) {
         fetch = fetch_key(s, candidate.identity.source)
         check_fetch(cfg, s, fetch, sum)?
     }

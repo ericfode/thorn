@@ -1,7 +1,7 @@
 namespace thorn;
 
 @derive(std.Json)
-priv struct Evaluation { steps: Vec<Step>, roots: Vec<u64>, resolved: std.json.Value }
+priv struct Evaluation { steps: Vec<Step>, roots: Vec<u64>, checks: Vec<u64> = [], resolved: std.json.Value }
 
 priv struct Resolution {
     cfg: Config
@@ -94,7 +94,7 @@ priv fn resolve_locked(config: Config, target: Target, require_lock: bool, captu
     let modules = graph.names
     let data = evaluate(cfg, entry, graph.code, root, modules)?
     Resolution {
-        cfg, modules: modules.clone(), plan: Plan { steps: data.steps, roots: data.roots }, resolved: data.resolved,
+        cfg, modules: modules.clone(), plan: Plan { steps: data.steps, roots: data.roots, checks: data.checks }, resolved: data.resolved,
         lock, previous, entry, code: graph.code.clone(), root,
     }
 }
@@ -106,7 +106,9 @@ priv fn evaluate(cfg: Config, entry: str, code: str, root: u64, modules: Vec<str
     spec.limits.timeout_ms = .Some(5000u64)
     let script = "$code\nreturn JSON.stringify(finish($root, ${std.json.encode(cfg.platform)}));"
     let outcome = provide { ps.NoHost, ps.InternalSecrets } {
-        ps.run_pure(spec, ps.Script { name: entry.clone(), code: script })
+        // Error.stack is visible to pure recipes. Keep the real path only
+        // in host diagnostics, never in the evaluator's script name.
+        ps.run_pure(spec, ps.Script { name: leaf(entry), code: script })
     }
     let plan = match outcome.result {
         .Done(value) => ps.Value.text(value) ?? "",
@@ -115,9 +117,24 @@ priv fn evaluate(cfg: Config, entry: str, code: str, root: u64, modules: Vec<str
     let data = try { std.json.decode<Evaluation>(plan)? } catch {
         std.json.Bad { at, field, .. } => fail problem("invalid plan: $field at byte $at"),
     }
+    // Missing HTTPS hashes can require I/O. Resolve them only for the
+    // requested closure. Planning and lock writers inspect both root kinds.
+    let needed: Vec<bool> = []
+    match cfg.selection {
+        .All => (),
+        .Build => if data.checks.len() != 0 { needed = required_steps(data.steps, data.roots, [])? },
+        .Tests { names } => {
+            data.checks = select_checks(data.steps, data.checks, names)?
+            needed = required_steps(data.steps, data.checks, [])?
+        },
+    }
     for i in 0..data.steps.len() {
+        if needed.len() != 0 && !needed[i] { continue }
         let s = data.steps[i].clone()
         if s.module >= modules.len() { fail problem("unknown recipe module") }
+        if data.checks.contains(i) && (declares_ci(s.action, "THORN_CHECK_INPUTS") || declares_ci(s.action, "THORN_CHECK_HARNESS")) {
+            fail usage("THORN_CHECK_INPUTS and THORN_CHECK_HARNESS are reserved for checks")
+        }
         let src = s.action.source
         if src.url != "" && src.sha256 == "" {
             data.steps[i].action.source.sha256 = source_pin(cfg, src.url, s.checksums)?
@@ -168,6 +185,7 @@ priv fn write_lock(engine: Engine, target: Target, pins: Pins, only: str) -> Loc
     defer { finish(run) }
     let cfg = run.cfg.clone()
     cfg.pins = pins
+    cfg.selection = .All
     cfg.only = only.clone()
     let r = resolve(cfg, target, false)?
     let resolved: Vec<std.json.Value> = [r.resolved.clone()]
@@ -183,7 +201,9 @@ priv fn write_lock(engine: Engine, target: Target, pins: Pins, only: str) -> Loc
             }
         }
         resolved.push(data.resolved)
-        for s in data.steps { if s.action.network != "" { others.push(s.clone()) } }
+        for i in 0..data.steps.len() {
+            if data.steps[i].action.network != "" && !data.checks.contains(i) { others.push(data.steps[i].clone()) }
+        }
     }
     lock_fetches(r, others)?
     if only != "" && !exists("${cfg.tmp}/updated")? { fail fault(.NotFound, "no import matched $only", "check the address in your project file") }

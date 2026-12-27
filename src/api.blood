@@ -205,7 +205,9 @@ pub fn Engine.plan(engine: Engine, target: Target) -> Plan needs { Machine } fai
     check_target(target)?
     let run = begin(engine)?
     defer { finish(run) }
-    let resolution = resolve(run.cfg, target, false)?
+    let cfg = run.cfg.clone()
+    cfg.selection = .All
+    let resolution = resolve(cfg, target, false)?
     for step in resolution.plan.steps {
         if step.action.source.git != "" {
             let _ = git_module(resolution.cfg, resolution.modules[step.module], step.action.source.git, "source", false)?
@@ -244,6 +246,7 @@ pub fn Engine.install(engine: Engine, packages: Vec<str>) -> Vec<Change> needs {
     defer { finish(run) }
     let target = Target { packages: packages.clone(), directory: run.cfg.tmp.clone() }
     let resolution = resolve(run.cfg, target, false)?
+    if resolution.plan.roots.len() != packages.len() { fail usage("cannot install a check receipt, use thorn test") }
     let build = build_for_activation(resolution)?
     let specs: Vec<str> = []
     for p in packages {

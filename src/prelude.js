@@ -13,7 +13,7 @@ function checkKeys(obj, allowed) {
   }
 }
 
-function declare(module, platform, spec) {
+function declare(module, platform, spec, check = false) {
   const outputs = spec.outputs ?? ["out"]
   const pkg = {}
   for (const slot of outputs) {
@@ -27,8 +27,36 @@ function declare(module, platform, spec) {
     pkg[slot] = ref
     if (slot === "out") pkg.path = ref.path
   }
-  packages.set(pkg, { module, platform, spec, outputs })
+  packages.set(pkg, { module, platform, spec, outputs, check })
   return pkg
+}
+
+function sandboxSpec(spec) {
+  if ((spec.script !== undefined) === (spec.run !== undefined)) throw new Error("expected exactly one of script or run")
+  if (spec.hostLibs !== undefined && (!Array.isArray(spec.hostLibs) || spec.hostLibs.some(lib => typeof lib !== "string"))) {
+    throw new Error("hostLibs must be an array of library names")
+  }
+  if (spec.network !== undefined && typeof spec.network !== "boolean") throw new Error("expected network: true or false")
+}
+
+// A package is itself an object, so recognize it before traversing groups.
+function exportedPackages(value) {
+  const result = []
+  const visiting = new Set()
+  function collect(item) {
+    if (packages.has(item)) {
+      result.push(item)
+      return
+    }
+    if (!item || typeof item !== "object") throw new Error("expected a package returned by thorn.build, thorn.compose or thorn.check")
+    if (visiting.has(item)) throw new Error("cyclic recipe exports")
+    visiting.add(item)
+    for (const child of Object.values(item)) collect(child)
+    visiting.delete(item)
+  }
+  collect(value)
+  if (!result.length) throw new Error("empty environment")
+  return result
 }
 
 function evaluate(id, platform, redirects, config) {
@@ -72,19 +100,22 @@ function evaluate(id, platform, redirects, config) {
       // A source override belongs to this import, never to a cached sibling.
       const base = packages.get(value)
       if (!base || base.spec.files) throw new Error("source override needs a build package")
-      const override = declare(id, base.platform, { ...base.spec, source: options.source })
+      const override = declare(id, base.platform, { ...base.spec, source: options.source }, base.check)
       packages.get(override).version = base.version
       return override
     },
     build(spec) {
       if (spec.vendor !== undefined) throw new Error("vendor was removed; fetch dependencies in a network: true step" + (mod.registry ? "; run `thorn registry update` to get current recipes" : ""))
       checkKeys(spec, ["version","name","outputs","source","tools","env","script","run","network","runsOn","sysroot","requires","hostLibs"])
-      if ((spec.script !== undefined) === (spec.run !== undefined)) throw new Error("expected exactly one of script or run")
-      if (spec.hostLibs !== undefined && (!Array.isArray(spec.hostLibs) || spec.hostLibs.some(lib => typeof lib !== "string"))) {
-        throw new Error("hostLibs must be an array of library names")
-      }
-      if (spec.network !== undefined && typeof spec.network !== "boolean") throw new Error("expected network: true or false")
+      sandboxSpec(spec)
       return declare(id, platform, spec)
+    },
+    check(spec) {
+      checkKeys(spec, ["version","name","source","tools","inputs","env","script","run","network","platform","runsOn","requires","hostLibs"])
+      sandboxSpec(spec)
+      if (typeof spec.name !== "string" || !spec.name) throw new Error("expected a check name")
+      if (spec.inputs !== undefined && !Array.isArray(spec.inputs)) throw new Error("check inputs must be an array of packages or .path() references")
+      return declare(id, spec.platform ?? platform, spec, true)
     },
     unpack(spec) {
       checkKeys(spec, ["name","version","archives","links","sysroot","requires","platform"])
@@ -97,8 +128,12 @@ function evaluate(id, platform, redirects, config) {
   }
   const value = mod.load(thorn)
   if (mod.requests.length) {
-    const pkg = packages.get(value)
-    if (!pkg) throw new Error("a published recipe must export a package")
+    // A named request has a single installable package, optionally
+    // accompanied by checks. Check-only recipes are also valid test targets.
+    const exported = exportedPackages(value)
+    const builds = exported.filter(item => !packages.get(item).check)
+    if (builds.length > 1) throw new Error("a published recipe must export a single build package")
+    const pkg = packages.get(builds[0] ?? exported[0])
     const version = pkg.spec.version ?? mod.version
     if (mod.version && version !== mod.version &&
         !(mod.version.split(".").length < 3 && version.startsWith(mod.version + "."))) {
@@ -115,8 +150,6 @@ function evaluate(id, platform, redirects, config) {
 function finish(entry, platform) {
   const value = evaluate(entry, platform, [])
   for (const rule of rules) if (!used.has(rule.id)) throw new Error("unused replacement: " + rule.from)
-  const roots = Array.isArray(value) ? value : [value]
-  if (!roots.length) throw new Error("empty environment")
   const steps = []
   const seen = new Map()
   function visit(pkg) {
@@ -125,7 +158,7 @@ function finish(entry, platform) {
       return seen.get(pkg)
     }
     const def = packages.get(pkg)
-    if (!def) throw new Error("expected a package returned by thorn.build or thorn.compose")
+    if (!def) throw new Error("expected a package returned by thorn.build, thorn.compose or thorn.check")
     seen.set(pkg, -1)
     const { spec, outputs, module, platform } = def
     const inputs = []
@@ -133,6 +166,7 @@ function finish(entry, platform) {
       if (typeof value === "string") return { text: value }
       const ref = paths.get(value)
       if (!ref) throw new Error("expected string or .path()")
+      if (packages.get(ref.pkg).check) throw new Error("checks are roots only and cannot be used as inputs")
       const step = visit(ref.pkg)
       let index = inputs.findIndex(x => x.step === step && x.slot === ref.slot)
       if (index < 0) {
@@ -155,6 +189,13 @@ function finish(entry, platform) {
       tools.push({ input: arg(tool.path()).input, sysroot: dep.spec.sysroot ?? false })
     }
     for (const tool of spec.tools ?? []) addTool(tool)
+    if (def.check) {
+      for (const input of spec.inputs ?? []) {
+        if (paths.has(input)) arg(input)
+        else if (input && typeof input.path === "function") arg(input.path())
+        else throw new Error("check inputs must contain packages or .path() references")
+      }
+    }
     // A build step gets its requires as inputs, a merged read-only $deps prefix,
     // and Linux store RPATH entries. Unpack and compose actions do not run a
     // sandbox job and keep their old shape.
@@ -204,9 +245,19 @@ function finish(entry, platform) {
       else if (source.startsWith("https://") && !source.includes(".git@")) source = { url: source }
       else source = { git: source }
     }
-    checkKeys(source, ["url", "sha256", "local", "git", "checksums", "file", "strip"])
+    checkKeys(source, ["url", "sha256", "local", "path", "exclude", "git", "checksums", "file", "strip"])
     if (source.file !== undefined && source.strip !== undefined) throw new Error("choose source.file or source.strip")
-    const { checksums = "", ...material } = source
+    const { checksums = "", path, exclude, ...material } = source
+    if (path !== undefined) {
+      if (typeof path !== "string" || !path || material.local !== undefined) throw new Error("expected one local source path")
+      material.local = path
+    }
+    if (exclude !== undefined) {
+      if (!material.local || !Array.isArray(exclude) || exclude.some(x => typeof x !== "string")) {
+        throw new Error("source.exclude requires a local source and an array of paths")
+      }
+      material.exclude = exclude.slice().sort()
+    }
     const step = steps.length
     steps.push({ module, inputs, checksums, version: def.version ?? spec.version ?? "", action: {
       archives: spec.archives ?? [], links: entries(spec.links ?? {}),
@@ -219,6 +270,18 @@ function finish(entry, platform) {
     seen.set(pkg, step)
     return step
   }
-  const selected = roots.map(visit)
-  return { steps, roots: selected, resolved }
+  const roots = []
+  const checks = []
+  const names = new Set()
+  for (const pkg of exportedPackages(value)) {
+    const def = packages.get(pkg)
+    const index = visit(pkg)
+    if (!def.check) roots.push(index)
+    else {
+      if (names.has(def.spec.name)) throw new Error("duplicate check name: " + def.spec.name)
+      names.add(def.spec.name)
+      checks.push(index)
+    }
+  }
+  return { steps, roots, checks, resolved }
 }

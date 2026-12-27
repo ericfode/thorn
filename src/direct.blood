@@ -2,7 +2,7 @@ namespace thorn;
 
 // Only the normalized digest crosses the identity boundary. Every directory,
 // including a Git export, uses the same v5 COPY policy on this host.
-priv struct Snapshot { root: str = "", sum: str = "" }
+priv struct Snapshot { root: str = "", patterns: str = "", sum: str = "" }
 priv struct Candidate {
     identity: Identity
     key: str
@@ -10,6 +10,7 @@ priv struct Candidate {
     work: str
     shareable: bool
     source_root: str
+    features: Vec<str>
 }
 
 priv fn normalized_digest(path: str) -> str needs { Machine } fails { Problem } {
@@ -27,11 +28,13 @@ priv fn source_snapshot(cfg: Config, module: str, src: Source, mut memo: Vec<Sna
     }
     if path == "" { return Snapshot {} }
     let root = absolute(path)?
-    for item in memo { if item.root == root { return item.clone() } }
+    let patterns = std.text.join(src.exclude, "\n")
+    for item in memo { if item.root == root && item.patterns == patterns { return item.clone() } }
     if !dir(root)? || cfg.tmp.starts_with("$root/") || root == "/" {
         fail problem("source must be a directory outside the workspace")
     }
-    let snapshot = Snapshot { root: root.clone(), sum: normalized_digest(root)? }
+    let sum = Sys.digest_source_filtered(c(root)?, c(patterns)?) ?? fail fault(.Io, Sys.error() ?? "source digest failed", "")
+    let snapshot = Snapshot { root: root.clone(), patterns, sum }
     memo.push(snapshot.clone())
     snapshot
 }
@@ -51,7 +54,8 @@ priv fn stage_snapshot(cfg: Config, candidate: Candidate) -> str needs { Machine
     }
     if !exists(path)? {
         let stage = "${cfg.tmp}/snapshot-$sum"
-        copy(candidate.source_root, stage)?
+        let patterns = std.text.join(candidate.identity.action.source.exclude, "\n")
+        ok(Sys.copy_filtered(c(candidate.source_root)?, c(stage)?, c(patterns)?))?
         // Hash the actual copy with ordinary PACK, including its actual modes.
         if digest(stage)? != sum {
             fail fault(.Integrity, "source changed while staging: ${candidate.source_root}", "retry the build with a stable source tree")
@@ -63,37 +67,45 @@ priv fn stage_snapshot(cfg: Config, candidate: Candidate) -> str needs { Machine
     path
 }
 
-priv fn predict(cfg: Config, modules: Vec<str>, p: Plan, needed: Vec<bool>, local: PeerBuilder, sites: Vec<Site>)
-    -> Vec<Option<Candidate>> needs { Machine } fails { Problem } {
-    let memo: Vec<Snapshot> = []
-    let plans: Vec<Option<Candidate>> = []
+priv fn predict(cfg: Config, modules: Vec<str>, p: Plan, needed: Vec<bool>, local: PeerBuilder, sites: Vec<Site>,
+    built: Vec<Built>, mut plans: Vec<Option<Candidate>>, mut memo: Vec<Snapshot>) needs { Machine } fails { Problem } {
     for i in 0..p.steps.len() {
-        if !needed[i] { plans.push(.None); continue }
+        if !needed[i] { continue }
         let s = p.steps[i]
-        let a = s.action
+        let a = s.action.clone()
         let module = modules[s.module]
         let shareable = cfg.options.github_repo == "" && module.starts_with("${cfg.home}/recipes/") &&
             a.source.local == "" && a.source.git == ""
         let inputs: Vec<Dependency> = []
+        let features: Vec<str> = []
+        if a.source.exclude.len() > 0 { features.push(SOURCE_EXCLUDE.clone()) }
         for edge in s.inputs {
             let dep = plans[edge.step].clone() ?? fail problem("missing input step")
             if !dep.identity.action.outputs.contains(edge.slot) { fail problem("unknown output '${edge.slot}' in ${dep.id}") }
             if !dep.shareable { shareable = false }
+            // A peer may need to import this input's full identity too.
+            if dep.identity.action.source.exclude.len() > 0 { add_unique(mut features, SOURCE_EXCLUDE) }
             inputs.push(Dependency { id: dep.id.clone(), slot: edge.slot.clone() })
+        }
+        if p.checks.contains(i) {
+            let sums: Vec<str> = []
+            for edge in s.inputs { sums.push(built[edge.step].digest.clone()) }
+            bind_check(mut a, inputs, sums)?
+            features.push(CHECK_HARNESS.clone())
         }
         let work = "${cfg.tmp}/$i"
         let source = source_snapshot(cfg, module, a.source, mut memo)?
-        let builder = choose_builder(cfg, local, sites, a, shareable)?
+        let builder = choose_builder(cfg, local, sites, a, shareable, features)?
         let identity = make_identity(a, inputs, source.sum, builder)?
         let id = identity_id(identity)
-        plans.push(.Some { value: Candidate { identity, key: id[0..64].clone(), id, work, shareable, source_root: source.root } })
+        plans[i] = .Some { value: Candidate { identity, key: id[0..64].clone(), id, work, shareable, source_root: source.root, features } }
     }
-    plans
 }
 
 priv struct Hit { path: str, sum: str }
 
 priv fn local_hit(cfg: Config, c: Candidate) -> Option<Hit> needs { Machine } fails { Problem } {
+    if cfg.fresh { return .None }
     let sum = stored_digest(cfg, c.id)?
     if sum == "" { return .None }
     .Some { value: Hit { path: "${cfg.home}/store/${c.id}", sum } }
@@ -119,6 +131,7 @@ priv fn accept_hit(cfg: Config, s: Step, c: Candidate, hit: Hit, reused: bool, w
     let result = finish_step(cfg, s, c, hit.sum, reused)?
     let dest = parent(result.dest)
     if hit.path != dest {
+        cancelled(cfg.options)?
         let _ = publish_record(cfg, c.id, hit.path, hit.sum)?
         if reused { step_progress(.Restored, s, c.key, "", waited_ms) }
     } else { step_progress(.Reuse, s, c.key, "", waited_ms) }
@@ -160,10 +173,10 @@ priv fn cached_step(
     true
 }
 
-priv fn cached_roots(cfg: Config, sites: Vec<Site>, p: Plan, plans: Vec<Option<Candidate>>, mut built: Vec<Built>)
+priv fn cached_roots(cfg: Config, sites: Vec<Site>, p: Plan, roots: Vec<u64>, plans: Vec<Option<Candidate>>, mut built: Vec<Built>)
     needs { Machine } fails { Problem } {
-    if cfg.full { return }
-    for root in p.roots {
+    if cfg.full || cfg.fresh { return }
+    for root in roots {
         if built[root].dest != "" || (p.steps[root].inputs.len() == 0 && (cfg.options.peers.len() == 0 || !cfg.options.offline)) { continue }
         let staged: Vec<Option<Hit>> = []
         for _ in 0..p.steps.len() { staged.push(.None) }

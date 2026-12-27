@@ -13,6 +13,7 @@ priv fn notice(phase: Phase, subject: str, message: str) needs { Events } {
 @derive(Copy)
 
 priv enum Pins { Read, Write, Update }
+priv enum Selection { Build, All, Tests { names: Vec<str> } }
 priv struct Config {
     options: Options
     root: str
@@ -22,9 +23,12 @@ priv struct Config {
     registry: str
     only: str = ""
     pins: Pins = .Read
+    selection: Selection = .Build
     locked: bool = false
     transient: bool = false
     full: bool = false
+    // Set only for the isolated, local second pass of a fresh test.
+    fresh: bool = false
     cache_origin: str = "https://anoma.ly/thorn/cache/v1"
     // Independent keys for the trusted local publisher and the Cloudflare builder.
     cache_keys: Vec<str> = [

@@ -19,6 +19,7 @@ priv fn check_run_target(target: Target) needs { std.sys.Env } fails { Problem }
 // The target is only a default. A recipe can import a root for another
 // platform or use a cross compiler with a foreign builder namespace.
 priv fn check_activation(action: Action, host: str) fails { Problem } {
+    if is_check(action) { fail usage("cannot activate check receipt ${action.name}, use thorn test") }
     let hint = "use thorn pack to export this build to a compatible host"
     if action.platform != host {
         fail fault(.Usage, "cannot run ${action.name} for ${action.platform} on $host", hint)

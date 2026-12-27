@@ -1,5 +1,14 @@
 namespace thorn;
 
+priv const SOURCE_EXCLUDE: str = "source-exclude-v1";
+
+// Old THP1 servers would execute a check as a plain build or discard an
+// unknown Source field while verifying an identity. Never ask them to do so.
+priv fn supports_features(status: PeerStatus, required: Vec<str>) -> bool {
+    for feature in required { if !status.features.contains(feature) { return false } }
+    true
+}
+
 priv struct Site {
     peer: Peer
     status: PeerStatus
@@ -140,7 +149,7 @@ priv fn builder_sites(cfg: Config, local: PeerBuilder, plan: Plan, needed: Vec<b
     sites
 }
 
-priv fn choose_builder(cfg: Config, local: PeerBuilder, sites: Vec<Site>, a: Action, shareable: bool) -> PeerBuilder needs { Machine } fails { Problem } {
+priv fn choose_builder(cfg: Config, local: PeerBuilder, sites: Vec<Site>, a: Action, shareable: bool, features: Vec<str>) -> PeerBuilder needs { Machine } fails { Problem } {
     if a.runsOn == local.platform { return local.clone() }
     let _ = policy_for(a.runsOn)?
     // Prefer a producer over a relay whose own script fingerprint may
@@ -149,6 +158,7 @@ priv fn choose_builder(cfg: Config, local: PeerBuilder, sites: Vec<Site>, a: Act
         for site in sites {
             if site.peer.platform != a.runsOn || (a.script != "" && !builder_can_script(site.status.builder)) { continue }
             if !shareable && !site.peer.allow_private { continue }
+            if !supports_features(site.status, features) { continue }
             if producing && (site.peer.cache_only || site.status.cache_only || (a.script != "" && !site.status.can_script) ||
                 (a.network != "" && (!site.peer.allow_network || !site.status.allow_network || cfg.options.github_repo != ""))) { continue }
             return site.status.builder.clone()
@@ -223,7 +233,7 @@ priv fn inventory(mut link: PeerLink, have: Have) -> Want needs { Machine } fail
     result
 }
 
-priv fn query_site(cfg: Config, peer: Peer, known: Vec<Site>, records: Vec<str>) -> Site needs { Machine } fails { Problem } {
+priv fn query_site(cfg: Config, peer: Peer, known: Vec<Site>, plans: Vec<Option<Candidate>>, indices: Vec<u64>) -> Site needs { Machine } fails { Problem } {
     let link = connect_peer(peer, cfg.options.cancel_on_signal)?
     defer { close_peer(move link) }
     let status = handshake(mut link, peer)?
@@ -233,6 +243,12 @@ priv fn query_site(cfg: Config, peer: Peer, known: Vec<Site>, records: Vec<str>)
         }
     }
     remember_builder(cfg.home, peer, status.builder)?
+    let records: Vec<str> = []
+    for i in indices {
+        if plans[i] is .Some { value } {
+            if supports_features(status, value.features) { add_unique(mut records, value.id) }
+        }
+    }
     let want = inventory(mut link, Have { records: records.clone(), trees: [], raw: [] })?
     Site { peer: peer.clone(), status, present: want.present }
 }
@@ -243,15 +259,15 @@ priv fn query_sites(cfg: Config, plans: Vec<Option<Candidate>>, needed: Vec<bool
     let sites: Vec<Site> = []
     if cfg.options.offline { return sites }
     for peer in cfg.options.peers {
-        let records: Vec<str> = []
+        let indices: Vec<u64> = []
         for i in 0..plans.len() {
             if !needed[i] { continue }
             if plans[i] is .Some { value } {
-                if value.shareable || peer.allow_private { add_unique(mut records, value.id) }
+                if value.shareable || peer.allow_private { indices.push(i) }
             }
         }
-        if records.len() == 0 { continue }
-        let site = try { query_site(cfg, peer, known, records)? } catch {
+        if indices.len() == 0 { continue }
+        let site = try { query_site(cfg, peer, known, plans, indices)? } catch {
             Problem { kind: .Io, message, .. } => { notice(.Miss, peer.name, message); continue },
             other => fail other,
         }
@@ -330,7 +346,7 @@ priv fn prepare_remote(cfg: Config, site: Site, mut link: PeerLink, s: Step, c: 
     -> Option<Built> needs { Machine } fails { Problem } {
     let status = confirm_site(mut link, site)?
     let network = site.peer.allow_network && status.allow_network && cfg.options.github_repo == ""
-    if status.cache_only || (s.action.network != "" && !network) || (s.action.script != "" && !status.can_script) {
+    if status.cache_only || !supports_features(status, c.features) || (s.action.network != "" && !network) || (s.action.script != "" && !status.can_script) {
         fail peer_io(site.peer.name, "execution unavailable")
     }
     if !c.shareable && !site.peer.allow_private { fail problem("private peer transfer denied") }
@@ -416,6 +432,7 @@ priv fn remote_ready(cfg: Config, site: Site, mut link: PeerLink, s: Step, c: Ca
 }
 
 priv fn can_dispatch(cfg: Config, site: Site, c: Candidate) -> bool {
+    if !supports_features(site.status, c.features) { return false }
     if site.peer.cache_only || site.status.cache_only || (!c.shareable && !site.peer.allow_private) { return false }
     if c.identity.action.network != "" && (!site.peer.allow_network || !site.status.allow_network || cfg.options.github_repo != "") { return false }
     if c.identity.action.script != "" && !site.status.can_script { return false }

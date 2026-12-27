@@ -482,6 +482,51 @@ int thorn_unpack_runtime(const char *dest) {
 // SOURCE streams exactly the archive PACK would see after a normalized COPY.
 // In particular, the root .git entry disappears while nested ones remain.
 enum { COPY, MERGE, SEAL, REMOVE, PACK, SOURCE };
+
+// Bytewise on both platforms. A '*' can consume only the current segment.
+// Backtrack to the last star without recursion or a host glob implementation.
+static int source_match(const char *path, const char *p, const char *end) {
+    const char *star = NULL, *retry = NULL;
+    while (*path) {
+        if (p < end && *p == '*') {
+            star = ++p;
+            retry = path;
+        } else if (p < end && *p == *path) {
+            if (*path == '/')
+                star = NULL;
+            path++;
+            p++;
+        } else if (star && *retry != '/') {
+            p = star;
+            path = ++retry;
+        } else
+            return 0;
+    }
+    while (p < end && *p == '*')
+        p++;
+    return p == end;
+}
+
+// Blood validates and joins the patterns with newlines. Only slashless
+// wildcards match at any depth. All other paths start at the source root.
+static int source_excluded(const char *rel, const char *patterns) {
+    if (!*rel)
+        return 0;
+    if (!strcmp(rel, ".git"))
+        return 1;
+    if (!*patterns)
+        return 0;
+    const char *slash = strrchr(rel, '/');
+    for (const char *p = patterns; *p;) {
+        const char *end = p + strcspn(p, "\n");
+        int name_only = slash && memchr(p, '*', end - p) && !memchr(p, '/', end - p);
+        if (source_match(name_only ? slash + 1 : rel, p, end))
+            return 1;
+        p = *end ? end + 1 : end;
+    }
+    return 0;
+}
+
 #ifdef _WIN32
 #include "archive_win.c"
 #else
@@ -515,7 +560,7 @@ static int file_copy(const char *src, const char *dst, int mode) {
 }
 // One physical walk for copying, composing a tool prefix, sealing and deleting.
 // Do not follow symlinks, including at collisions when joining two tool trees.
-static int walk(const char *src, const char *dst, int op, struct archive *out) {
+static int walk(const char *src, const char *dst, int op, struct archive *out, const char *patterns) {
     char *paths[] = {(char *)src, NULL};
     FTS *tree = fts_open(paths, FTS_PHYSICAL | FTS_NOCHDIR, order);
     if (!tree)
@@ -528,6 +573,13 @@ static int walk(const char *src, const char *dst, int op, struct archive *out) {
         if (*rel == '/')
             rel++;
         char to[PATH_MAX], target[PATH_MAX];
+        if ((op == COPY || op == SOURCE) && p->fts_info != FTS_DP && source_excluded(rel, patterns)) {
+            if (p->fts_info == FTS_D && fts_set(tree, p, FTS_SKIP)) {
+                rc = fail("skipping %s: %s", path, strerror(errno));
+                break;
+            }
+            continue;
+        }
         if (p->fts_info == FTS_ERR || p->fts_info == FTS_DNR || p->fts_info == FTS_NS) {
             rc = fail("reading %s: %s", path, strerror(p->fts_errno));
             break;
@@ -543,13 +595,6 @@ static int walk(const char *src, const char *dst, int op, struct archive *out) {
         }
         if (p->fts_info == FTS_DP)
             continue;
-        if ((op == COPY || op == SOURCE) && !strcmp(rel, ".git")) {
-            if (p->fts_info == FTS_D && fts_set(tree, p, FTS_SKIP)) {
-                rc = fail("skipping %s: %s", path, strerror(errno));
-                break;
-            }
-            continue;
-        }
         int dir = p->fts_info == FTS_D, sym = p->fts_info == FTS_SL || p->fts_info == FTS_SLNONE;
         if (!dir && !sym && p->fts_info != FTS_F) {
             rc = fail("not a regular file: %s", path);
@@ -652,15 +697,16 @@ static int walk(const char *src, const char *dst, int op, struct archive *out) {
     return rc;
 }
 #endif
-int thorn_copy(const char *src, const char *dst) { return walk(src, dst, COPY, NULL); }
-int thorn_merge(const char *src, const char *dst) { return walk(src, dst, MERGE, NULL); }
-int thorn_seal(const char *src) { return walk(src, "", SEAL, NULL); }
-int thorn_remove(const char *src) { return walk(src, "", REMOVE, NULL); }
+int thorn_copy_filtered(const char *src, const char *dst, const char *patterns) { return walk(src, dst, COPY, NULL, patterns); }
+int thorn_copy(const char *src, const char *dst) { return thorn_copy_filtered(src, dst, ""); }
+int thorn_merge(const char *src, const char *dst) { return walk(src, dst, MERGE, NULL, ""); }
+int thorn_seal(const char *src) { return walk(src, "", SEAL, NULL, ""); }
+int thorn_remove(const char *src) { return walk(src, "", REMOVE, NULL, ""); }
 static la_ssize_t hash_write(struct archive *a, void *ctx, const void *buf, size_t len) {
     (void)a;
     return sha_update((struct sha_ctx *)ctx, buf, len) ? (la_ssize_t)len : -1;
 }
-static const char *pack_tree(const char *src, const char *dst, int op) {
+static const char *pack_tree(const char *src, const char *dst, int op, const char *patterns) {
     struct archive *out = archive_write_new();
     struct sha_ctx ctx = {0};
     unsigned char d[32];
@@ -673,7 +719,7 @@ static const char *pack_tree(const char *src, const char *dst, int op) {
     } else if (!sha_init(&ctx) || archive_write_open(out, &ctx, NULL, hash_write, NULL))
         rc = fail("initializing tree digest");
     if (!rc)
-        rc = walk(src, "", op, out);
+        rc = walk(src, "", op, out, patterns);
     if (archive_write_close(out) != ARCHIVE_OK && !rc)
         rc = fail("closing archive: %s", archive_error_string(out));
     archive_write_free(out);
@@ -682,6 +728,7 @@ static const char *pack_tree(const char *src, const char *dst, int op) {
     sha_free(&ctx);
     return rc ? NULL : *dst ? thorn_sha(dst) : hex(d);
 }
-const char *thorn_pack(const char *src, const char *dst) { return pack_tree(src, dst, PACK); }
-const char *thorn_digest_source(const char *src) { return pack_tree(src, "", SOURCE); }
-const char *thorn_pack_source(const char *src, const char *dst) { return pack_tree(src, dst, SOURCE); }
+const char *thorn_pack(const char *src, const char *dst) { return pack_tree(src, dst, PACK, ""); }
+const char *thorn_digest_source_filtered(const char *src, const char *patterns) { return pack_tree(src, "", SOURCE, patterns); }
+const char *thorn_digest_source(const char *src) { return thorn_digest_source_filtered(src, ""); }
+const char *thorn_pack_source(const char *src, const char *dst) { return pack_tree(src, dst, SOURCE, ""); }

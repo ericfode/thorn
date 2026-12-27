@@ -1,0 +1,224 @@
+namespace thorn;
+
+pub struct TestOptions {
+    checks: Vec<str> = []
+    fresh: bool = false
+    logs: bool = false
+}
+
+@derive(std.Json)
+pub struct CheckOutcome {
+    name: str
+    id: str
+    digest: str
+    status: str
+    reused: bool
+    @std.Json(omit_empty: true) output: str = ""
+}
+
+@derive(std.Json)
+pub struct TestResult {
+    checks: Vec<CheckOutcome>
+    passed: u64
+    executed: u64
+    reused: u64
+}
+
+priv const CHECK_HARNESS: str = "thorn-check-v1";
+priv const CHECK_LOG_LIMIT: u64 = 1048576;
+
+@derive(std.Json)
+priv struct CheckedInput { id: str, slot: str, digest: str }
+
+priv fn check_commitment(inputs: Vec<Dependency>, sums: Vec<str>) -> str fails { Problem } {
+    if inputs.len() != sums.len() { fail problem("missing check input digests") }
+    let items: Vec<CheckedInput> = []
+    for i in 0..inputs.len() {
+        let dep = inputs[i]
+        if !valid_hash(sums[i]) { fail problem("missing verified check input: ${dep.id}") }
+        items.push(CheckedInput { id: dep.id.clone(), slot: dep.slot.clone(), digest: sums[i].clone() })
+    }
+    sha(std.json.encode(items))
+}
+
+// v5 and THP1 already carry ordered environment bindings. The two generated
+// bindings deliberately occur in reverse lexical order, so a sorted ordinary
+// build environment can never be mistaken for a lowered check.
+priv fn is_check(a: Action) -> bool {
+    let n = a.env.len()
+    n >= 2 && a.env[n-2].name == "THORN_CHECK_INPUTS" && a.env[n-1].name == "THORN_CHECK_HARNESS" &&
+        a.env[n-1].value.text == CHECK_HARNESS
+}
+
+priv fn bind_check(mut a: Action, inputs: Vec<Dependency>, sums: Vec<str>) fails { Problem } {
+    let commitment = check_commitment(inputs, sums)?
+    a.env.push(Binding { name: "THORN_CHECK_INPUTS", value: Arg { text: commitment } })
+    a.env.push(Binding { name: "THORN_CHECK_HARNESS", value: Arg { text: CHECK_HARNESS } })
+}
+
+@derive(std.Json)
+priv struct CheckReceipt {
+    version: u64 = 1
+    name: str
+    status: str = "passed"
+    exit_code: u64 = 0
+    harness: str = CHECK_HARNESS
+}
+
+priv fn receipt(name: str) -> str { std.json.encode(CheckReceipt { name: name.clone() }) }
+
+// Darwin and Windows expose a random Casket directory to the program. Strip
+// only the runner's own prefix and numeric nonce, leaving the suffix useful.
+priv fn normalize_sandbox(body: str, prefix: str) -> str {
+    if !body.contains(prefix) { return body.clone() }
+    let parts = body.split(prefix)
+    let result = parts[0].clone()
+    for i in 1..parts.len() {
+        let part = parts[i]
+        let end: u64 = 0
+        while end < part.len && ((part.byte(end) >= '0' && part.byte(end) <= '9') || part.byte(end) == '-') { end += 1 }
+        result.push(if end == 0 { prefix.clone() } else { "<sandbox>" })
+        result.push(part[end..part.len])
+    }
+    result
+}
+
+priv fn normalize_check_paths(cfg: Config, work: str, chunk: str) -> str {
+    let body = chunk.clone()
+    if windows_host() {
+        let drive = work[0..3].clone()
+        for prefix in ["$work/result.casket-", "${drive}casket-"] {
+            body = normalize_sandbox(body, prefix)
+            body = normalize_sandbox(body, prefix.replace("/", "\\"))
+        }
+    } else if std.os.macos() {
+        body = normalize_sandbox(body, "$work/result.casket-")
+        body = body.replace("$work/", "<work>/").replace("${cfg.root}/", "<runtime>/").replace("${cfg.home}/", "<thorn>/")
+    } else {
+        body = body.replace(store_prefix(), "<store>")
+    }
+    body
+}
+
+// Truncate AFTER normalization. Otherwise two different-length homes or
+// nonces change how many lines fit. Read bounded blocks with lookahead so
+// neither a runner path nor a UTF-8 character is split at a block boundary.
+priv fn check_log(cfg: Config, work: str) -> str needs { Machine } fails { Problem } {
+    let path = "$work/build.log"
+    let fd = std.sys.Fs.open(path, .Read) ?? fail fault(.Io, "cannot open $path", "")
+    defer { std.sys.close_quiet(move fd) }
+    let anchor = std.bytes.of_str(if windows_host() { work[0..2].clone() } else if std.os.macos() { "${cfg.home}/" } else { store_prefix() })
+    let overlap = work.len + cfg.root.len + 256
+    let block = 65536 + overlap
+    let buf = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let body = ""
+    while body.len <= CHECK_LOG_LIMIT {
+        buf.clear()
+        let n = std.sys.Fs.read_at(fd, pos, block + overlap, mut buf) ?? fail fault(.Io, "cannot read $path", "")
+        if n == 0 { return body }
+        let take = n
+        if n == block + overlap {
+            let start = std.bytes.find(buf.view_of(), block - overlap, n, anchor.view_of())
+            take = if start < block { start } else { block }
+            // At most three continuation bytes can belong to a partial code point.
+            for _ in 0..3 {
+                if (buf.byte(take) & 192u8) != 128u8 { break }
+                take -= 1
+            }
+        }
+        let chunk = std.text.from_utf8_lossy(buf.view_of()[0..take])
+        body.push(normalize_check_paths(cfg, work, chunk))
+        pos += take
+    }
+    let marker = "\n[thorn: output truncated]\n"
+    let end = std.text.floor_char_boundary(body, CHECK_LOG_LIMIT - marker.len)
+    "${body[0..end]}$marker"
+}
+
+// The sandbox's writable output is disposable. In particular, it cannot
+// supply its own verdict, symlinks, or extra files for the canonical record.
+priv fn write_check(cfg: Config, work: str, name: str) needs { Machine } fails { Problem } {
+    let out = "$work/result/out"
+    move_scratch("$work/result", "$work/check-scratch")?
+    mkdir(out)?
+    write_scratch("$out/output.txt", check_log(cfg, work)?)?
+    write_scratch("$out/check.json", receipt(name))?
+}
+
+// Enforce the receipt contract both on import and on every local cache hit.
+// A digest alone cannot distinguish a valid receipt from arbitrary output
+// returned by a builder that does not implement this harness.
+priv fn verify_check(files: str, a: Action) needs { Machine } fails { Problem } {
+    if !is_check(a) { return }
+    let out = "$files/out"
+    let entries = names(out)?
+    let log = "$out/output.txt"
+    if entries.len() != 2 || !entries.contains("check.json") || !entries.contains("output.txt") ||
+        kind(log)? != std.sys.FileKind.File || kind("$out/check.json")? != std.sys.FileKind.File {
+        fail fault(.Integrity, "invalid check receipt: ${a.name}", "")
+    }
+    let expected = receipt(a.name)
+    let size = std.sys.Fs.stat(log) ?? fail fault(.Io, "cannot stat $log", "")
+    let meta = std.sys.Fs.stat("$out/check.json") ?? fail fault(.Io, "cannot stat $out/check.json", "")
+    if size.len > CHECK_LOG_LIMIT || meta.len != expected.len || record_text("$out/check.json")? != expected {
+        fail fault(.Integrity, "invalid check receipt: ${a.name}", "")
+    }
+    let _ = record_text(log)?
+}
+
+priv fn select_checks(steps: Vec<Step>, checks: Vec<u64>, names: Vec<str>) -> Vec<u64> fails { Problem } {
+    let available: Vec<str> = []
+    let selected: Vec<u64> = []
+    for index in checks {
+        if index >= steps.len() { fail problem("unknown check root") }
+        let name = steps[index].action.name
+        available.push(name.clone())
+        if names.len() == 0 || names.contains(name) { selected.push(index) }
+    }
+    for name in names {
+        if !available.contains(name) {
+            let list = if available.len() == 0 { "none" } else { std.text.join(available, ", ") }
+            fail fault(.NotFound, "unknown check '$name' (available checks: $list)", "")
+        }
+    }
+    if selected.len() == 0 { fail fault(.NotFound, "no checks exported by this recipe", "export a thorn.check alongside the build roots") }
+    selected
+}
+
+pub fn Engine.test(engine: Engine, target: Target, options: TestOptions) -> TestResult needs { Machine } fails { Problem } {
+    check_target(target)?
+    let run = begin(engine)?
+    defer { finish(run) }
+    let cfg = run.cfg.clone()
+    cfg.selection = .Tests { names: options.checks.clone() }
+    let r = resolve(cfg, target, false)?
+    let p = r.plan
+    let inputs: Vec<u64> = []
+    for i in p.checks {
+        let step = p.steps[i]
+        if options.fresh && step.action.runsOn != cfg.platform {
+            fail usage("fresh check ${step.action.name} requires a local ${step.action.runsOn} builder")
+        }
+        for edge in step.inputs { if !inputs.contains(edge.step) { inputs.push(edge.step) } }
+    }
+    let built = schedule_roots(r.cfg, r.modules, p, inputs, p.checks, options.fresh)?
+    let result = TestResult { checks: [], passed: 0, executed: 0, reused: 0 }
+    for i in p.checks {
+        let b = built[i]
+        let path = parent(b.dest)
+        let output = ""
+        if options.logs {
+            let fd = record_lock(path, true)?
+            defer { casket.close_fd(fd) }
+            if verify_locked(path)? != b.digest { fail fault(.Integrity, "check changed before log replay: $path", "") }
+            output = record_text("${canonical(path)?}/out/output.txt")?
+        }
+        result.checks.push(CheckOutcome {
+            name: p.steps[i].action.name.clone(), id: leaf(path), digest: b.digest.clone(), status: "passed", reused: b.reused, output,
+        })
+        result.passed += 1
+        if b.reused { result.reused += 1 } else { result.executed += 1 }
+    }
+    result
+}

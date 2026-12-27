@@ -273,6 +273,7 @@ priv fn runtime_edges(identity: Identity, scanned: Vec<str>) -> Vec<str> fails {
 priv fn materialize(record: str, store: str, outputs: Vec<str>, own: str, identity: Identity) -> str needs { Machine } fails { Problem } {
     let files = "$record/files"
     check_output_tree(files, outputs)?
+    verify_check(files, identity.action)?
     let linux = linux_format(identity.action.runsOn)
     let paths: Vec<str> = []
     let refs: Vec<str> = []

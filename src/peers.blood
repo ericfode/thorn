@@ -43,6 +43,8 @@ pub struct PeerStatus {
     cache_only: bool
     allow_network: bool
     can_script: bool
+    /// Optional THP1 capabilities. Earlier builders advertise none.
+    @std.Json(omit_empty: true) features: Vec<str> = []
 }
 
 pub fn Engine.probe_peer(engine: Engine, name: str) -> PeerStatus needs { Machine } fails { Problem } {

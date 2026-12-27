@@ -44,6 +44,7 @@ priv fn serve_status(cfg: Config, options: ServeOptions) -> PeerStatus needs { M
         name: "", protocol: 1, version: version(), max_jobs: options.max_jobs, busy: busy.to_u64(),
         cache_only: options.cache_only, allow_network: !cfg.options.offline && options.allow_network && !options.cache_only,
         can_script: builder_can_script(builder), builder,
+        features: [CHECK_HARNESS, SOURCE_EXCLUDE],
     }
 }
 
@@ -177,6 +178,9 @@ priv fn serve_build(cfg: Config, options: ServeOptions, rid: u64, build: PeerBui
     if build.version.len > 1024 || build.input_digests.len() != identity.inputs.len() {
         fail serve_error("protocol", "invalid build metadata")
     }
+    if is_check(a) && a.env[a.env.len()-2].value.text != check_commitment(identity.inputs, build.input_digests)? {
+        fail serve_error("integrity", "check input commitment mismatch for $id")
+    }
     serve_progress(rid, .Check, build, "", 0)?
     let config = cfg.clone()
     config.options.offline = cfg.options.offline || !options.allow_network || !build.allow_network
@@ -227,6 +231,7 @@ priv fn serve_build(cfg: Config, options: ServeOptions, rid: u64, build: PeerBui
             fail PeerError { code, problem: issue }
         },
     }
+    cancelled(config.options)?
     publish("$work/record", dest)?
     PeerBuilt { id: id.clone(), digest: sum, reused: false }
 }
@@ -235,7 +240,7 @@ priv struct ServerReply { kind: str, body: str, keep_open: bool = true }
 
 // Build logs are arbitrary bytes. Bound the text again after replacing
 // malformed UTF-8, which can expand each bad byte to three bytes.
-priv fn serve_log(path: str) -> PeerLog needs { std.sys.Fs } {
+priv fn log_tail(path: str) -> PeerLog needs { std.sys.Fs } {
     let empty = PeerLog { text: "", truncated: false }
     let size = try { std.sys.Fs.stat(path)?.len } catch { _ => return empty }
     if size == 0 { return empty }
@@ -281,7 +286,7 @@ priv fn serve_operation(engine: Engine, options: ServeOptions, msg: Envelope, bl
             ServerReply { kind: "stored", body: "{}" }
         },
         "build" => {
-            defer { log = serve_log("${cfg.tmp}/work/build.log") }
+            defer { log = log_tail("${cfg.tmp}/work/build.log") }
             let result = serve_build(cfg, options, msg.rid, serve_body<PeerBuild>(msg)?)?
             ServerReply { kind: "built", body: std.json.encode(result) }
         },

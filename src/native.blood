@@ -27,6 +27,8 @@ pub extern service Sys {
     fn unpack_runtime(dst: std.ffi.CStr) -> i32 = "thorn_unpack_runtime";
     fn pack_source(path: std.ffi.CStr, dst: std.ffi.CStr) -> Option<str> = "thorn_pack_source";
     fn digest_source(path: std.ffi.CStr) -> Option<str> = "thorn_digest_source";
+    fn digest_source_filtered(path: std.ffi.CStr, patterns: std.ffi.CStr) -> Option<str> = "thorn_digest_source_filtered";
+    fn copy_filtered(src: std.ffi.CStr, dst: std.ffi.CStr, patterns: std.ffi.CStr) -> i32 = "thorn_copy_filtered";
     fn copy(src: std.ffi.CStr, dst: std.ffi.CStr) -> i32 = "thorn_copy";
     fn merge(src: std.ffi.CStr, dst: std.ffi.CStr) -> i32 = "thorn_merge";
     fn seal(path: std.ffi.CStr) -> i32 = "thorn_seal";

@@ -133,13 +133,17 @@ priv fn execute_action(order: WorkOrder, work: str) -> str needs { Machine } fai
             if src.url != "" { stage_source("${cfg.home}/sources/${src.sha256}", src, source)? }
         }
         let action = job(cfg, a, work, refs, "${store_prefix()}/$id/files", source)?
-        sandbox(action, work)?
-        for slot in a.outputs { move_scratch("$result/output_$slot", "$result/$slot")? }
-        wire_libraries(a, refs, result)?
-        audit_libraries(a, refs, result)?
+        let checking = is_check(a)
+        sandbox(action, work, checking)?
+        if checking { write_check(cfg, work, a.name)? }
+        else {
+            for slot in a.outputs { move_scratch("$result/output_$slot", "$result/$slot")? }
+            wire_libraries(a, refs, result)?
+            audit_libraries(a, refs, result)?
+        }
         // Darwin's $out is Casket's staging path, removed after the build.
         // Sources and object files may stay mentioned, as in debug maps.
-        if !std.os.linux() {
+        if !std.os.linux() && !checking {
             for slot in a.outputs {
                 let leak = host_reference(result, slot, "/outputs/output_")?
                 if std.os.target_os() == 2u8 && leak == "" { leak = host_reference(result, slot, "\\roots\\output_")? }
@@ -184,6 +188,7 @@ priv fn root_paths(build: Build) -> Vec<str> {
 
 priv fn build_resolved(r: Resolution) -> Build needs { Machine } fails { Problem } {
     let p = r.plan
+    if p.roots.len() == 0 { fail usage("recipe exports only checks, use thorn test") }
     let built = schedule(r.cfg, r.modules, p)?
     let result = Build { roots: [], outputs: [], built: 0, reused: 0 }
     for item in built {
@@ -207,6 +212,7 @@ priv fn build_resolved(r: Resolution) -> Build needs { Machine } fails { Problem
 pub fn Plan.why(p: Plan, name: str) -> Vec<Vec<str>> fails { Problem } {
     let paths: Vec<Vec<str>> = []
     for id in p.roots { explain(p, id, name, [], mut paths)? }
+    for id in p.checks { explain(p, id, name, [], mut paths)? }
     if paths.len() == 0 { fail problem("$name is not in this graph") }
     paths
 }

@@ -42,6 +42,13 @@ priv fn check_input(arg: Arg, count: u64) fails { Problem } {
 
 priv fn validate_action(a: Action, inputs: Vec<Dependency>, source: str) fails { Problem } {
     check(false, a)?
+    if is_check(a) {
+        let n = a.env.len()
+        if a.outputs.len() != 1 || a.outputs[0] != "out" || (a.script == "" && a.argv.len() == 0) ||
+            a.env[n-1].value.input != 0 || a.env[n-2].value.input != 0 || !valid_hash(a.env[n-2].value.text) {
+            fail problem("invalid check action: ${a.name}")
+        }
+    }
     if !platforms().contains(a.platform) { fail problem("invalid output platform: ${a.platform}") }
     if !clean_arg(a.script) || !clean_arg(a.source.git) || !clean_arg(a.source.url) || !clean_arg(a.source.file) {
         fail problem("invalid source or script")

@@ -8,6 +8,7 @@ pub struct Source {
     local: str = ""
     @std.Json(omit_empty: true) file: str = ""
     strip: u64 = 1
+    @std.Json(omit_empty: true) exclude: Vec<str> = []
 }
 
 /// 0 is a literal, otherwise a one-based reference into the step's own input list.
@@ -55,7 +56,11 @@ pub struct Action {
 pub struct Step { module: u64, checksums: str = "", version: str = "", inputs: Vec<Input>, action: Action }
 
 @derive(std.Json)
-pub struct Plan { steps: Vec<Step>, roots: Vec<u64> }
+pub struct Plan {
+    steps: Vec<Step>
+    roots: Vec<u64>
+    @std.Json(omit_empty: true) checks: Vec<u64> = []
+}
 
 priv fn word(s: str) -> bool {
     if s.len == 0 || s.len > 64 { return false }
@@ -87,6 +92,21 @@ priv fn permitted_host_lib(name: str) -> bool {
         "libpulse.so.0", "libpipewire-0.3.so.0",
     ]
     listed.contains(name)
+}
+
+// Newlines separate patterns at the native boundary. Neither platform
+// accepts drive letters, backslashes, control bytes or dot components.
+priv fn check_exclusions(src: Source) fails { Problem } {
+    if src.exclude.len() == 0 { return }
+    if src.local == "" { fail problem("source.exclude requires a local directory") }
+    for i in 0..src.exclude.len() {
+        let path = src.exclude[i]
+        if !relative(path) || path.contains(":") { fail problem("invalid source.exclude path: '$path'") }
+        for j in 0..path.len {
+            if path.byte(j) < 32u8 || path.byte(j) == 127u8 { fail problem("invalid control character in source.exclude") }
+        }
+        if i > 0 && src.exclude[i-1] == path { fail problem("duplicate source.exclude path: '$path'") }
+    }
 }
 
 priv fn check(registry: bool, a: Action) fails { Problem } {
@@ -142,6 +162,7 @@ priv fn check(registry: bool, a: Action) fails { Problem } {
     if a.network != "" && (a.network != "host" || (a.script == "" && a.argv.len() == 0)) {
         fail problem("${a.name}: only a script or run step can use the network")
     }
+    check_exclusions(a.source)?
     if a.source.strip > 1 || (a.source.file != "" && (!relative(a.source.file) || a.source.file.contains("/") || a.source.url == "")) { fail problem("invalid source file or strip count") }
     if a.source.git != "" && (a.source.local != "" || a.source.url != "" || a.source.sha256 != "") { fail problem("ambiguous source") }
     if a.source.url != "" || a.source.sha256 != "" {

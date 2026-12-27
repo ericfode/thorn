@@ -60,7 +60,14 @@ priv fn poll_local(cfg: Config, s: Step, c: Candidate, mut state: StepState) -> 
     // The worker never touches the store. In particular, a rejected network
     // output is still private when the coordinator checks the project's pin.
     let result = finish_step(cfg, s, c, sum, false)?
-    publish("${c.work}/record", "${cfg.home}/store/${c.id}")?
+    // We still hold the destination lock. A fresh run may confirm a valid
+    // receipt but can never replace it, even with a different passing log.
+    let prior = if cfg.fresh { stored_locked(cfg, c.id)? } else { "" }
+    if prior != "" && prior != sum {
+        fail Problem { kind: .Integrity, step: step_label(s), message: "fresh check differs from the cached receipt: ${c.id}" }
+    }
+    cancelled(cfg.options)?
+    if prior == "" { publish("${c.work}/record", "${cfg.home}/store/${c.id}")? }
     close_step(mut state)
     .Some { value: result }
 }
@@ -73,7 +80,7 @@ priv fn start_local(cfg: Config, s: Step, candidate: Candidate, built: Vec<Built
     if fd == -2 { wait_for(mut state, s, candidate, "store"); return .None }
     ok(fd)?
     defer { if state.record < 0 { casket.close_fd(fd) } }
-    let sum = stored_locked(cfg, candidate.id)?
+    let sum = if cfg.fresh { "" } else { stored_locked(cfg, candidate.id)? }
     if sum != "" {
         let hit = Hit { path: "${cfg.home}/store/${candidate.id}", sum }
         return .Some { value: accept_hit(cfg, s, candidate, hit, true, waited(state))? }
@@ -96,14 +103,15 @@ priv fn start_local(cfg: Config, s: Step, candidate: Candidate, built: Vec<Built
 
 // Walk backwards from unmet roots. A cache hit cuts only its own build
 // edges. Keeping the original indices also lets lock_fetches select a subgraph.
-priv fn required_steps(p: Plan, built: Vec<Built>) -> Vec<bool> fails { Problem } {
+priv fn required_steps(steps: Vec<Step>, roots: Vec<u64>, built: Vec<Built>) -> Vec<bool> fails { Problem } {
     let needed: Vec<bool> = []
-    for i in 0..p.steps.len() { needed.push(p.roots.contains(i)) }
-    for root in p.roots { if root >= p.steps.len() { fail problem("unknown root") } }
-    for offset in 0..p.steps.len() {
-        let i = p.steps.len() - 1 - offset
-        if !needed[i] || built[i].dest != "" { continue }
-        for edge in p.steps[i].inputs {
+    for i in 0..steps.len() { needed.push(roots.contains(i)) }
+    for root in roots { if root >= steps.len() { fail problem("unknown root") } }
+    for offset in 0..steps.len() {
+        let i = steps.len() - 1 - offset
+        if !needed[i] { continue }
+        if built.len() != 0 && built[i].dest != "" { needed[i] = false; continue }
+        for edge in steps[i].inputs {
             if edge.step >= i { fail problem("invalid build graph") }
             needed[edge.step] = true
         }
@@ -112,32 +120,60 @@ priv fn required_steps(p: Plan, built: Vec<Built>) -> Vec<bool> fails { Problem 
 }
 
 priv fn schedule(cfg: Config, modules: Vec<str>, p: Plan) -> Vec<Built> needs { Machine } fails { Problem } {
+    schedule_roots(cfg, modules, p, p.roots, [], false)?
+}
+
+// A check has no candidate (and hence no lookup, flight, or peer inventory)
+// until every direct input has a verified canonical digest. Keep the ordinary
+// candidates and the source memo across this boundary.
+priv fn schedule_roots(cfg: Config, modules: Vec<str>, p: Plan, roots: Vec<u64>, checks: Vec<u64>, fresh: bool)
+    -> Vec<Built> needs { Machine } fails { Problem } {
     let built: Vec<Built> = []
-    for _ in 0..p.steps.len() { built.push(Built { dest: "", outputs: [], digest: "", reused: false }) }
+    let plans: Vec<Option<Candidate>> = []
+    let memo: Vec<Snapshot> = []
+    for _ in 0..p.steps.len() {
+        built.push(Built { dest: "", outputs: [], digest: "", reused: false })
+        plans.push(.None)
+    }
     let prior = guard_peer_signals(cfg.options)?
     defer { unguard_peer_signals(cfg.options, mut prior) }
     let local = local_builder(cfg)?
-    let initial = required_steps(p, built)?
+    if roots.len() > 0 { schedule_pass(cfg, modules, p, roots, local, mut built, mut plans, mut memo)? }
+    if checks.len() > 0 {
+        let check_cfg = cfg.clone()
+        if fresh {
+            check_cfg.fresh = true
+            check_cfg.options.cache = false
+            check_cfg.options.peers = []
+            check_cfg.options.prefer_peer = false
+        }
+        schedule_pass(check_cfg, modules, p, checks, local, mut built, mut plans, mut memo)?
+    }
+    built
+}
+
+priv fn schedule_pass(cfg: Config, modules: Vec<str>, p: Plan, roots: Vec<u64>, local: PeerBuilder,
+    mut built: Vec<Built>, mut plans: Vec<Option<Candidate>>, mut memo: Vec<Snapshot>) needs { Machine } fails { Problem } {
+    let initial = required_steps(p.steps, roots, built)?
     let builders = builder_sites(cfg, local, p, initial)?
-    let plans = predict(cfg, modules, p, initial, local, builders)?
+    predict(cfg, modules, p, initial, local, builders, built, mut plans, mut memo)?
     if cfg.options.peers.len() != 0 && !cfg.options.offline && !cfg.full {
         // A warm native closure makes no outgoing connections, even when
         // prefer_peer is set. Do not disclose already satisfied roots.
         let local_only = cfg.clone()
         local_only.options.offline = true
-        cached_roots(local_only, [], p, plans, mut built)?
+        cached_roots(local_only, [], p, roots, plans, mut built)?
     }
-    let unmet = required_steps(p, built)?
-    for i in 0..built.len() { if built[i].dest != "" { unmet[i] = false } }
+    let unmet = required_steps(p.steps, roots, built)?
     let sites = query_sites(cfg, plans, unmet, builders)?
-    cached_roots(cfg, sites, p, plans, mut built)?
+    cached_roots(cfg, sites, p, roots, plans, mut built)?
     // A local root can cut build edges but cannot vouch for a project
     // fetch pin. Validate those actions even when absent from its runtime.
-    let graph = p.clone()
+    let required = roots.clone()
     for i in 0..initial.len() {
-        if initial[i] && p.steps[i].action.network != "" && !graph.roots.contains(i) { graph.roots.push(i) }
+        if initial[i] && p.steps[i].action.network != "" && !required.contains(i) { required.push(i) }
     }
-    let needed = required_steps(graph, built)?
+    let needed = required_steps(p.steps, required, built)?
     let states: Vec<StepState> = []
     for _ in p.steps { states.push(StepState {}) }
     defer { for i in 0..states.len() { close_step(mut states[i]) } }
@@ -289,5 +325,4 @@ priv fn schedule(cfg: Config, modules: Vec<str>, p: Plan) -> Vec<Built> needs { 
         }
         if !changed { std.sys.Clock.sleep(std.time.millis(3)) }
     }
-    built
 }

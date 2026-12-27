@@ -347,7 +347,7 @@ pub fn helper() -> Option<u8> needs { Runtime } {
 
 // Only a fresh worker calls this. Its private stdin is the lifetime of
 // the coordinator's writer, so cancellation also covers an abrupt exit.
-priv fn sandbox(action: casket.Action, base: str) needs { Machine } fails { Problem } {
+priv fn sandbox(action: casket.Action, base: str, checking: bool) needs { Machine } fails { Problem } {
     let exe = Sys.self_path() ?? fail problem("missing sandbox helper path")
     if std.os.macos() { write("$base/build.log", "")? }
     let cancel = casket.Cancel.Readable { fd: 0 }
@@ -362,7 +362,7 @@ priv fn sandbox(action: casket.Action, base: str) needs { Machine } fails { Prob
         casket.Outcome.Cancelled => "build cancelled",
         casket.Outcome.Unsettled { workspace } => "sandbox cleanup incomplete: $workspace",
     }
-    let tail = Sys.tail(c("$base/build.log")?) ?? ""
+    let tail = if checking { log_tail("$base/build.log").text } else { Sys.tail(c("$base/build.log")?) ?? "" }
     let exit_code: Option<u8> = if outcome is .Exited { code } { .Some { value: code } } else { .None }
     let kind: Fault = if outcome is .Cancelled { .Cancelled } else { .BuildFailed }
     fail Problem { message: failure, kind, diagnostic: tail.trim(), exit_code }
