@@ -65,6 +65,7 @@ priv struct CliArgs {
     args: Vec<str> = []
     command: Vec<str> = []
     peers: PeerFlags = PeerFlags {}
+    local_jobs: Option<str> = .None
     direct: bool
     help: bool = false
     json: bool = false
@@ -99,6 +100,15 @@ priv fn scan_arguments(mode: str, raw: Vec<str>) -> CliArgs {
                 if i == raw.len() || raw[i].starts_with("-") { parsed.error = "expected a name after --peer" }
                 else { parsed.peers.names.push(raw[i].clone()); i += 1 }
             },
+            "--local-jobs" => {
+                if i == raw.len() || raw[i].starts_with("-") {
+                    parsed.error = "expected an integer between 1 and 16 after --local-jobs"
+                } else {
+                    if parsed.local_jobs is .Some { .. } { parsed.error = "specify --local-jobs only once" }
+                    parsed.local_jobs = .Some { value: raw[i].clone() }
+                    i += 1
+                }
+            },
             "--max-jobs" | "--cache-only" | "--allow-network" => {
                 parsed.error = "$value applies only to thorn serve"
                 if value == "--max-jobs" && i < raw.len() && !raw[i].starts_with("-") { i += 1 }
@@ -114,7 +124,16 @@ priv fn scan_arguments(mode: str, raw: Vec<str>) -> CliArgs {
     parsed
 }
 
-priv fn settings() -> thorn.Options needs { thorn.Runtime } fails { thorn.Problem } {
+priv fn local_job_limit(flag: Option<str>) -> u64 needs { std.sys.Env } fails { thorn.Problem } {
+    let (name, raw) = if flag is .Some { value } { ("--local-jobs", value.clone()) }
+        else if std.sys.Env.var("THORN_LOCAL_JOBS") is .Some { value } { ("THORN_LOCAL_JOBS", value.clone()) }
+        else { return 0 }
+    let jobs = std.text.parse_u64(raw) ?? 0
+    if jobs == 0 || jobs > 16 { fail usage("$name must be an integer between 1 and 16") }
+    jobs
+}
+
+priv fn settings(local_jobs: Option<str>) -> thorn.Options needs { thorn.Runtime } fails { thorn.Problem } {
     let user = if windows_host() {
         let profile = env("USERPROFILE")
         normalize_path(if profile == "" { env("HOME") } else { profile })
@@ -144,7 +163,7 @@ priv fn settings() -> thorn.Options needs { thorn.Runtime } fails { thorn.Proble
         home: base, bin: if user == "" { "" } else { normalize_path("$user/.local/bin") },
         registry: env("THORN_REGISTRY"),
         mirrors, github_repo: env("THORN_GITHUB_REPO"), offline: env("THORN_OFFLINE") == "1",
-        cache: env("THORN_CACHE") != "0", cores, cancel_on_signal: true,
+        cache: env("THORN_CACHE") != "0", cores, local_jobs: local_job_limit(local_jobs)?, cancel_on_signal: true,
     }
     if std.sys.Env.var("THORN_REGISTRY_URL") is .Some { value } { opts.registry_url = value.clone() }
     opts
@@ -162,6 +181,9 @@ priv fn dispatch(mode: str, parsed: CliArgs) -> u8 needs { thorn.Machine, thorn.
     if parsed.help { help(mode)?; return 0u8 }
     if parsed.error != "" { fail usage(parsed.error) }
     if parsed.json && (mode == "run" || mode == "shell") { fail usage("--json does not apply to thorn $mode") }
+    if (mode == "peers" || mode == "upgrade") && parsed.local_jobs is .Some { .. } {
+        fail usage("--local-jobs does not apply to thorn $mode")
+    }
     if !peer_build_command(mode) && (parsed.peers.disabled || parsed.peers.prefer || parsed.peers.names.len() != 0) {
         fail usage("peer selection flags do not apply to thorn $mode")
     }
@@ -197,7 +219,7 @@ priv fn cli(mode: str, parsed: CliArgs) needs { thorn.Machine, thorn.UpgradeSys,
     if home_var == "" && (env("THORN_HOME") == "" || mode == "install" || mode == "uninstall" || mode == "sync" || mode == "rollback") {
         fail usage(if windows_host() { "USERPROFILE is not set" } else { "HOME is not set" })
     }
-    let opts = settings()?
+    let opts = settings(parsed.local_jobs)?
     if peer_build_command(mode) {
         opts.peers = build_peers(parsed.peers)?
         opts.prefer_peer = parsed.peers.prefer
@@ -343,42 +365,46 @@ priv fn cli(mode: str, parsed: CliArgs) needs { thorn.Machine, thorn.UpgradeSys,
             event(1,"✓","32","packed","$size in $key")
         }
         say(result.digest)
-    } else {
-        let prompt = ""
-        let directories: Vec<str> = []
-        if mode == "shell" {
-            let prepared = engine.environment(target)?
-            show_result(prepared.build, true)
-            if !terminal(2) && Console.quiet() == 0 { log("thorn: shell ready · type exit to leave") }
-            prompt = if windows_host() { "(thorn) $$P$$G" } else if color(2) { "\\[\x1b[36m\\](thorn)\\[\x1b[0m\\] \\w \\$ " } else { "(thorn) \\w \\$ " }
-            command = if windows_host() { ["cmd.exe"] } else { ["bash", "--noprofile", "--norc", "-i"] }
-            directories = prepared.directories
-        } else if env("THORN_VERBOSE") == "1" {
-            let prepared = engine.environment(target)?
-            show_result(prepared.build, false)
-            if direct {
-                let program: Vec<str> = [prepared.default_command(packages[0])?]
-                for arg in command { program.push(arg.clone()) }
-                command = program
-            }
-            directories = prepared.directories
-        } else {
-            let program = if direct { "" } else { command[0].clone() }
-            let launch = engine.launch(target, program)?
-            show_result(launch.build, false)
-            if direct {
-                let argv: Vec<str> = [launch.command]
-                for arg in command { argv.push(arg.clone()) }
-                command = argv
-            }
-            directories = launch.directories
+    } else if mode == "shell" {
+        let prepared = engine.environment(target)?
+        defer { prepared.release() }
+        show_result(prepared.build, true)
+        if !terminal(2) && Console.quiet() == 0 { log("thorn: shell ready · type exit to leave") }
+        let prompt = if windows_host() { "(thorn) $$P$$G" } else if color(2) { "\\[\x1b[36m\\](thorn)\\[\x1b[0m\\] \\w \\$ " } else { "(thorn) \\w \\$ " }
+        let shell: Vec<str> = if windows_host() { ["cmd.exe"] } else { ["bash", "--noprofile", "--norc", "-i"] }
+        exec_prepared(prepared.directories, prompt, shell)?
+    } else if env("THORN_VERBOSE") == "1" {
+        let prepared = engine.environment(target)?
+        defer { prepared.release() }
+        show_result(prepared.build, false)
+        if direct {
+            let argv: Vec<str> = [prepared.default_command(packages[0])?]
+            for arg in command { argv.push(arg.clone()) }
+            command = argv
         }
-        settle()
-        let path = std.ffi.CStr.from_str(std.text.join(directories, path_separator())) ?? fail usage("invalid PATH")
-        let ps1 = std.ffi.CStr.from_str(prompt) ?? fail usage("invalid prompt")
-        let argv = cstrings(command) ?? fail usage("invalid argument")
-        if Console.exec(path, ps1, argv.view_of()) < 0 { fail thorn.fault(.Io, Console.error() ?? "cannot run ${command[0]}", "") }
+        exec_prepared(prepared.directories, "", command)?
+    } else {
+        let program = if direct { "" } else { command[0].clone() }
+        let launch = engine.launch(target, program)?
+        defer { launch.release() }
+        show_result(launch.build, false)
+        if direct {
+            let argv: Vec<str> = [launch.command.clone()]
+            for arg in command { argv.push(arg.clone()) }
+            command = argv
+        }
+        exec_prepared(launch.directories, "", command)?
     }
+}
+
+// Success keeps the lease with the running command. Any return unwinds the
+// caller's deferred release, including argument preparation or exec errors.
+priv fn exec_prepared(directories: Vec<str>, prompt: str, command: Vec<str>) needs { thorn.Runtime, Console } fails { thorn.Problem } {
+    settle()
+    let path = std.ffi.CStr.from_str(std.text.join(directories, path_separator())) ?? fail usage("invalid PATH")
+    let ps1 = std.ffi.CStr.from_str(prompt) ?? fail usage("invalid prompt")
+    let argv = cstrings(command) ?? fail usage("invalid argument")
+    if Console.exec(path, ps1, argv.view_of()) < 0 { fail thorn.fault(.Io, Console.error() ?? "cannot run ${command[0]}", "") }
 }
 
 @derive(std.Json)

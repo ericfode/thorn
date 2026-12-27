@@ -19,6 +19,22 @@ priv fn cstrings(values: Vec<str>) -> Vec<u64> needs { std.mem.Arena } fails { s
     pointers
 }
 
+priv fn waited_note(ms: u64) -> str {
+    if ms == 0 { return "" }
+    let elapsed = if ms < 1000 { "$ms ms" } else { "${ms/1000}.${(ms%1000)/100} s" }
+    " · waited $elapsed"
+}
+
+priv fn waiting_detail(detail: str, reason: str) -> str {
+    match reason {
+        "flight" => "$detail · another build of this step",
+        "store" => "$detail · store record lock",
+        "local-slot" => "$detail · local CPU capacity",
+        "home" | "" => "for another Thorn process to release the shared store lock",
+        _ => "for another Thorn process to release the $reason lock",
+    }
+}
+
 /// A build start arms the elapsed timer; any later event ends that build.
 priv layer Renderer: thorn.Events needs { thorn.Runtime, Console } {
     fn emit(update: thorn.Progress) {
@@ -26,6 +42,7 @@ priv layer Renderer: thorn.Events needs { thorn.Runtime, Console } {
         let name = if update.version == "" { update.subject.clone() } else { "${update.subject}@${update.version}" }
         let build = if update.key == "" { name.clone() } else { "$name ${update.key[0..12]}" }
         let detail = if update.peer == "" { build.clone() } else { "$build via ${update.peer}" }
+        let waited = waited_note(update.waited_ms)
         let verbose = env("THORN_VERBOSE") == "1"
         let run = Console.run_mode() != 0
         Console.pulse(0)
@@ -42,28 +59,26 @@ priv layer Renderer: thorn.Events needs { thorn.Runtime, Console } {
             },
             .Warning => log("thorn: ${update.message}"),
             .Miss => if verbose { log("cache miss: $detail: ${update.message}") },
-            .Waiting => match update.wait_reason {
-                "flight" | "store" => progress("waiting", "$detail · another build"),
-                "local-slot" => progress("waiting", "$detail · local CPU capacity"),
-                "home" | "" => progress("waiting", "for another Thorn process to release the store lock"),
-                _ => progress("waiting", "for another Thorn process to release the ${update.wait_reason} lock"),
-            },
+            .Waiting => progress("waiting", "${waiting_detail(detail, update.wait_reason)}$waited"),
             .Check => if color(2) && !verbose && !run { progress("check","$detail  ${update.position}/${update.total}") },
             .Resolve => if terminal(2) && (!run || verbose) { progress("resolve",detail) },
             .Fetch => progress("fetch",detail),
             .Download => progress("download",detail),
             .Build => {
-                progress("build",detail)
+                progress("build","$detail$waited")
                 Console.pulse(1)
             },
-            .Unpack => progress("unpack",detail),
-            .Compose => progress("compose",detail),
+            .Unpack => progress("unpack","$detail$waited"),
+            .Compose => progress("compose","$detail$waited"),
             .Pack => if terminal(2) { progress("pack",detail) },
             .Restore => if terminal(2) { progress("restore",detail) },
-            .Restored => if !terminal(2) { log("restored $detail") },
+            .Restored => {
+                if !terminal(2) { log("restored $detail$waited") }
+                else if waited != "" { event(2,"·","2","restored","$detail$waited") }
+            },
             .Reuse => {
-                if !terminal(2) { if verbose || !run { log("reuse $detail") } }
-                else if verbose { event(2,"·","2","reuse",detail) }
+                if !terminal(2) { if verbose || !run || waited != "" { log("reuse $detail$waited") } }
+                else if verbose || waited != "" { event(2,"·","2","reuse","$detail$waited") }
             },
         }
     }

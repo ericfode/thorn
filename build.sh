@@ -35,6 +35,7 @@ deps() {
   ./psychoscript/deps.sh
   mkdir -p pkg/casket
   checkout casket ab444a57ded3265a553c52e5222f91f27db15c7e ../casket lib | tar xf - -C pkg/casket --strip-components=1
+  git apply --directory=pkg/casket scripts/casket-process-group.patch
 }
 prepare() {
   deps

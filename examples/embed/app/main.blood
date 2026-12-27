@@ -23,6 +23,7 @@ fn run(dir: str) needs { thorn.Machine } fails { thorn.Problem } {
     let build = engine.build(target)?
     let changes = engine.install(target.packages)?
     let env = engine.environment(target)?
+    defer { env.release() }
     let child = env.run(["hello"])?
     let _ = try std.sys.Stdio.write_out("steps: ${plan.steps.len()}, ${build.built} built, ${changes[0].current}: ${child.stdout}")
 }

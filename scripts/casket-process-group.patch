@@ -1,0 +1,20 @@
+--- a/supervise.blood
++++ b/supervise.blood
+@@ -75,6 +75,8 @@
+         continue
+     }
++    // Stop the leader first on cancellation. If it is still setting up its
++    // process group, it cannot run the recipe after the group signal.
++    if cancelled || failed { let _ = Native.kill(pid, 9) }
+     let _ = Native.kill(-pid, 9)
+-    if cancelled || failed { let _ = Native.kill(pid, 9) }
+     let status: i32 = reap(pid)
+     if cancelled { return -70 }
+@@ -109,5 +111,6 @@
+     }
+     close_fd(errors.second)
+-    let _ = Native.group(pid, pid)
++    // The child establishes its group before exec. Racing that setpgid from
++    // the supervisor can cause Darwin to reject the child's call.
+     let status: i32 = monitor(pid)
+     let stage: i32 = receive(errors.first, 0)

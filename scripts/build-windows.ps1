@@ -391,6 +391,7 @@ try {
         if (-not $gitBash) { throw 'Git Bash (bin\bash.exe) is required to run psychoscript/deps.sh' }
         Invoke-Checked $gitBash @('./psychoscript/deps.sh')
         Stage-GitArchive 'casket' $casketPin (Join-Path (Split-Path -Parent $repoRoot) 'casket') 'lib' (Join-Path $repoRoot 'pkg\casket') $cache $tarExe
+        Invoke-Checked $gitExe @('apply', '--directory=pkg/casket', 'scripts/casket-process-group.patch')
         $tempIr = Join-Path $cache ("win-ir-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
         $irDir = $tempIr
         Invoke-Checked $bloodExe @('load', '.')

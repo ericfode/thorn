@@ -148,7 +148,7 @@ thorn gc                    # preview only
 thorn gc --apply            # remove the listed builds
 ```
 
-Close running environments first. Thorn keeps the current and previous user profiles and every build they depend on. Project lockfiles record how to rebuild packages, not a request to retain them in the store. `gc` also removes runtimes unpacked by other Thorn versions and downloaded sources that no kept build names. It keeps source and fetch pins. Cached Git repositories and module trees are kept, because locked imports resolve from them offline.
+Thorn keeps the current and previous user profiles, live `thorn run` and `thorn shell` environments, and their dependencies. Project lockfiles record how to rebuild packages. `gc` also removes unused runtimes, staged source trees and downloaded sources. It keeps source and fetch pins, Git repositories and module trees so locked imports can resolve offline.
 
 ## Share a project
 
@@ -388,7 +388,7 @@ Host thorn-linux
     UserKnownHostsFile ~/.ssh/thorn_known_hosts
 ```
 
-Thorn uses SSH batch mode, enforces strict host-key checking and disables forwarding. Use the same server job limit for every builder connection to one store. `thorn serve` reserves stdout for THP1 and sends diagnostics to stderr. Add `--cache-only` to the forced command to serve existing records without accepting uploads or builds.
+Thorn uses SSH batch mode, enforces strict host-key checking and disables forwarding. Use the same `--max-jobs` limit for every builder connection to one store. Incoming builds also share the store's `THORN_LOCAL_JOBS` budget with local CLI invocations. `thorn serve` reserves stdout for THP1 and sends diagnostics to stderr. Add `--cache-only` to the forced command to serve existing records without accepting uploads or builds.
 
 On a Mac, build and export Linux outputs for a Linux machine.
 
@@ -465,8 +465,9 @@ stage_install /usr/local make install
 
 It runs the command with `DESTDIR="$out"`, moves everything under `$out/usr/local` (including dotfiles, merging into existing directories) into `$out/`, and removes the empty staging prefix directories. Use it instead of `mv "$out/usr/local"/* "$out/"`, which misses dotfiles and leaves `$out/usr` behind.
 
-- `source: "."` snapshots the recipe directory. A Git address as a source fetches files without adopting the upstream recipe. HTTPS sources strip one top-level directory by default. Set `strip: 0` for a flat tar or ZIP archive, or `file: "tool"` for a standalone file. Specify `{ url, sha256 }` to verify the first download. Otherwise `thorn lock` can record a first-use digest.
-- Linux schedules up to four independent steps at once and tells build tools how many cores to use. Set `THORN_CORES` to a value from `1` to `16`; use `1` to run serially. Scripts see `THORN_CORES`, `MAKEFLAGS=-j<N>`, `CARGO_BUILD_JOBS=N`, `GOMAXPROCS=N` and `CMAKE_BUILD_PARALLEL_LEVEL=N` unless the recipe sets the variable itself; these values don't change a step's build key.
+- `source: "."` snapshots the recipe directory. The root `.git` entry is ignored, so matching Git worktrees share a source digest. Nested `.git` entries, ignored files and dirty edits count as source. A Git address as a source fetches files without adopting the upstream recipe. HTTPS sources strip one top-level directory by default. Set `strip: 0` for a flat tar or ZIP archive, or `file: "tool"` for a standalone file. Specify `{ url, sha256 }` to verify the first download. Otherwise `thorn lock` can record a first-use digest.
+- `THORN_CORES` sets the per-invocation CPU budget from `1` to `16` and defaults to `4`. Independent steps can overlap. Each script receives its grant through `THORN_CORES`, `MAKEFLAGS=-j<N>`, `CARGO_BUILD_JOBS=N`, `GOMAXPROCS=N` and `CMAKE_BUILD_PARALLEL_LEVEL=N`. Explicit recipe settings take precedence. Scheduler grants leave v5 build keys unchanged.
+- `THORN_LOCAL_JOBS` sets the shared local CPU budget for all processes using one `THORN_HOME`, including incoming peer builds. Set it from `1` to `16` or override it with `--local-jobs N` after the Thorn command. An unset value uses the available host CPUs, which also cap explicit values. Use a consistent limit for callers sharing a store. The budget is cooperative and applies to local execution. Cache hits, plans and profile listings can proceed while all permits are in use. Concurrent requests for the same cold action share one execution and reuse its verified result.
 - `THORN_HOME` selects the store (default `~/.local/share/thorn`). `THORN_REGISTRY` selects another registry checkout. `THORN_OFFLINE=1` requires all inputs to be cached.
 - Only use trusted recipes. The sandbox isolates build inputs; it isn't a boundary for hostile programs. On Linux a PID namespace stops every process when the build ends. macOS has none: a process that leaves the build's process group, such as a daemon or `setsid` child, keeps running after the build. See [MACOS.md](MACOS.md#recipe-portability).
 
@@ -540,4 +541,4 @@ Offline on Linux: `tests/cli.sh`, `catalog.sh`, `discover.sh`, `registry.sh`, `r
 
 The [five-tool environment](examples/project.js) exercises Git, Python, Node, PostgreSQL and ripgrep, and `tests/slow-acceptance.sh` verifies it. The routine tests cover scoped overrides, Git locking, using a cached build offline, real shared libraries and cross-compilation. See [Releasing](RELEASING.md) for the local build and publication process.
 
-The offline suite on both hosts runs `tests/peers.sh` using Python 3 and local subprocess peers. Run `tests/peer-cross.sh` on macOS for the foreign build and restore round trip. It uses an AMD64 Docker container or an SSH destination in `THORN_CROSS_PEER` with a matching Linux AMD64 Thorn on its PATH and shell access for disposable test stores.
+The offline suite on both hosts runs `tests/peers.sh` and `tests/concurrency.sh` using Python 3. The concurrency suite exercises linked worktrees, local CPU permits, crash recovery and GC, and requires at least two available CPUs. Run `tests/peer-cross.sh` on macOS for the foreign build and restore round trip. It uses an AMD64 Docker container or an SSH destination in `THORN_CROSS_PEER` with a matching Linux AMD64 Thorn on its PATH and shell access for disposable test stores.

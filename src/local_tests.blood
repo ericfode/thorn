@@ -1,0 +1,58 @@
+namespace thorn;
+
+priv const V5_SEED: str = "e3d09e48f2d927bf5dbcbddcf3901df9afc3be65567a440690f74e6f5b2ed018-v5-seed";
+
+priv fn v5_fixture_builder() -> PeerBuilder {
+    PeerBuilder {
+        platform: "darwin-arm64", policy: "thorn:darwin-v5",
+        shell: "770878ba9b296d8f8f136bfd1f67a637b60009247985d4f603290b9056d0880f",
+        toolchain: "clt:9e3c348d4af1a2ebf78676eaaeedb24b83f9711455ca71ee6bf14bf890917989 sdk:MacOSX27.2.sdk:8b7e6db98c8862218dbc3b5a3cc121748cc72ba87a75473a4314ec58e85d3372",
+    }
+}
+
+// These identity.json bytes and store IDs agree in a6134df and 155bdb4.
+// Freeze the builder receipt so running the test requires neither that SDK nor a macOS host.
+test "v5 identity bytes for a local-source script" {
+    let action = Action {
+        name: "v5-seed", platform: "darwin-arm64", runsOn: "darwin-arm64",
+        outputs: ["out", "data"], source: Source { local: "./src" },
+        script: "cat note > \"$$data/note\"\nprintf \"%s\n\" \"$$LABEL\" > \"$$out/label\"",
+        argv: [], tools: [], files: [],
+        env: [Binding { name: "LABEL", value: Arg { text: "literal \"quotes\" and  slash" } }],
+    }
+    let identity = make_identity(action, [], "a1dd23c1b11595405a57e3e4b7167ee1a486cfacc8b8433eb9ddb01ff36af2c6", v5_fixture_builder())?
+    let expected = std.text.join([
+        "{\"policy\":\"thorn:darwin-v5\",\"action\":{\"archives\":[],\"links\":[],\"name\":\"v5-seed\",",
+        "\"platform\":\"darwin-arm64\",\"runsOn\":\"darwin-arm64\",\"outputs\":[\"out\",\"data\"],",
+        "\"source\":{\"url\":\"\",\"sha256\":\"\",\"local\":\"./src\",\"strip\":1},\"vendor\":\"\",",
+        "\"script\":\"cat note > \\\"$$data/note\\\"\\nprintf \\\"%s\\n\\\" \\\"$$LABEL\\\" > \\\"$$out/label\\\"\",",
+        "\"argv\":[],\"tools\":[],\"env\":[{\"name\":\"LABEL\",\"value\":{\"input\":0,\"text\":\"literal \\\"quotes\\\" and  slash\"}}],\"files\":[]},",
+        "\"inputs\":[],\"source\":\"a1dd23c1b11595405a57e3e4b7167ee1a486cfacc8b8433eb9ddb01ff36af2c6\",",
+        "\"shell\":\"770878ba9b296d8f8f136bfd1f67a637b60009247985d4f603290b9056d0880f\",",
+        "\"toolchain\":\"clt:9e3c348d4af1a2ebf78676eaaeedb24b83f9711455ca71ee6bf14bf890917989 sdk:MacOSX27.2.sdk:8b7e6db98c8862218dbc3b5a3cc121748cc72ba87a75473a4314ec58e85d3372\"}",
+    ], "")
+    assert std.json.encode(identity) == expected
+    assert identity_id(identity) == V5_SEED
+}
+
+test "v5 identity bytes for a composition with ordered input slots" {
+    let action = Action {
+        name: "layout", platform: "darwin-arm64", runsOn: "darwin-arm64",
+        outputs: ["out"], source: Source {}, script: "", argv: [], tools: [], env: [],
+        files: [
+            Binding { name: "data/note", value: Arg { input: 1, text: "note" } },
+            Binding { name: "out/label", value: Arg { input: 2, text: "label" } },
+        ],
+    }
+    let inputs: Vec<Dependency> = [Dependency { id: V5_SEED, slot: "data" }, Dependency { id: V5_SEED, slot: "out" }]
+    let identity = make_identity(action, inputs, "", v5_fixture_builder())?
+    let expected = std.text.join([
+        "{\"policy\":\"thorn:darwin-v5\",\"action\":{\"archives\":[],\"links\":[],\"name\":\"layout\",",
+        "\"platform\":\"darwin-arm64\",\"runsOn\":\"darwin-arm64\",\"outputs\":[\"out\"],",
+        "\"source\":{\"url\":\"\",\"sha256\":\"\",\"local\":\"\",\"strip\":1},\"vendor\":\"\",\"script\":\"\",\"argv\":[],\"tools\":[],\"env\":[],",
+        "\"files\":[{\"name\":\"data/note\",\"value\":{\"input\":1,\"text\":\"note\"}},{\"name\":\"out/label\",\"value\":{\"input\":2,\"text\":\"label\"}}]},",
+        "\"inputs\":[{\"id\":\"$V5_SEED\",\"slot\":\"data\"},{\"id\":\"$V5_SEED\",\"slot\":\"out\"}],\"source\":\"\",\"shell\":\"\"}",
+    ], "")
+    assert std.json.encode(identity) == expected
+    assert identity_id(identity) == "06062a0654f3d50c473ba5969733589a439d46cb94534d99723ea370c2445354-layout"
+}

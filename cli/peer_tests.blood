@@ -145,10 +145,58 @@ test "JSON errors are requested only by Thorn flags, even when a peer value is m
 }
 
 test "serve parses capacity and policy flags" {
-    let opts = serve_options(["--cache-only", "--max-jobs", "4", "--allow-network"])?
+    let (opts, jobs) = serve_options(["--cache-only", "--max-jobs", "4", "--local-jobs", "2", "--allow-network"])?
     assert opts.max_jobs == 4 && opts.cache_only && opts.allow_network
+    assert jobs == .Some { value: "2" }
     let bad = try { let _ = serve_options(["--max-jobs"])?; false } catch { err => err.kind is .Usage }
     assert bad
     let repeated = try { let _ = serve_options(["--max-jobs", "0", "--max-jobs", "1"])?; false } catch { err => err.kind is .Usage }
     assert repeated
+}
+
+test "local jobs defaults to the host and the flag overrides the environment" {
+    provide { std.sim.SimEnvStore, std.sim.SimSysEnv } {
+        assert local_job_limit(.None)? == 0
+        std.sim.EnvCtrl.set("THORN_LOCAL_JOBS", "16")
+        assert local_job_limit(.None)? == 16
+        std.sim.EnvCtrl.set("THORN_LOCAL_JOBS", "bad")
+        assert local_job_limit(scan_arguments("build", ["--local-jobs", "1"]).local_jobs)? == 1
+        for raw in ["", "0", "17", "-1", "2.5", "18446744073709551616"] {
+            std.sim.EnvCtrl.set("THORN_LOCAL_JOBS", raw)
+            let env_rejected = try { let _ = local_job_limit(.None)?; false } catch {
+                err => err.kind is .Usage && err.message.contains("THORN_LOCAL_JOBS")
+            }
+            let flag_rejected = try { let _ = local_job_limit(.Some { value: raw.clone() })?; false } catch {
+                err => err.kind is .Usage && err.message.contains("--local-jobs")
+            }
+            assert env_rejected && flag_rejected
+        }
+    }
+}
+
+test "run consumes local jobs before its package and forwards child options" {
+    let direct = scan_arguments("run", ["--local-jobs", "2", "hello", "--json", "--local-jobs", "child"])
+    assert direct.direct && !direct.json && direct.error == ""
+    assert direct.local_jobs == .Some { value: "2" } && direct.args == ["hello"]
+    assert direct.command == ["--json", "--local-jobs", "child"]
+    let explicit = scan_arguments("run", ["hello", "--local-jobs", "2", "--", "tool", "--local-jobs", "child", "--json"])
+    assert !explicit.direct && !explicit.json && explicit.error == ""
+    assert explicit.local_jobs == .Some { value: "2" } && explicit.args == ["hello"]
+    assert explicit.command == ["tool", "--local-jobs", "child", "--json"]
+    let json = scan_arguments("run", ["--local-jobs", "2", "--json", "hello"])
+    assert json.json && json.args == ["hello"]
+    let missing = scan_arguments("build", ["--local-jobs", "--json"])
+    assert missing.json && missing.error.contains("--local-jobs")
+    let duplicate = scan_arguments("build", ["--local-jobs", "1", "--local-jobs", "2", "hello"])
+    assert duplicate.error.contains("only once") && duplicate.args == ["hello"]
+}
+
+test "wait rendering distinguishes contention and reports elapsed time only after a wait" {
+    assert waiting_detail("demo", "flight") == "demo · another build of this step"
+    assert waiting_detail("demo", "store") == "demo · store record lock"
+    assert waiting_detail("demo", "local-slot") == "demo · local CPU capacity"
+    assert waiting_detail("demo", "home") == "for another Thorn process to release the shared store lock"
+    assert waited_note(0) == ""
+    assert waited_note(82) == " · waited 82 ms"
+    assert waited_note(2345) == " · waited 2.3 s"
 }

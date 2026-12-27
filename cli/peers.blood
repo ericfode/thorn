@@ -140,9 +140,10 @@ priv fn peer_build_command(mode: str) -> bool {
     }
 }
 
-priv fn serve_options(args: Vec<str>) -> thorn.ServeOptions fails { thorn.Problem } {
+priv fn serve_options(args: Vec<str>) -> (thorn.ServeOptions, Option<str>) fails { thorn.Problem } {
     let options = thorn.ServeOptions {}
     let jobs_set = false
+    let local_jobs: Option<str> = .None
     let i: u64 = 0
     while i < args.len() {
         let arg = args[i]
@@ -157,10 +158,16 @@ priv fn serve_options(args: Vec<str>) -> thorn.ServeOptions fails { thorn.Proble
                 options.max_jobs = std.text.parse_u64(args[i]) ?? fail usage("--max-jobs must be an integer between 1 and 16")
                 i += 1
             },
+            "--local-jobs" => {
+                if local_jobs is .Some { .. } { fail usage("specify --local-jobs only once") }
+                if i >= args.len() { fail usage("expected a value after --local-jobs") }
+                local_jobs = .Some { value: args[i].clone() }
+                i += 1
+            },
             _ => fail usage_hint("unexpected serve argument $arg", "try thorn help serve"),
         }
     }
-    options
+    (options, local_jobs)
 }
 
 priv fn serve_command(args: Vec<str>) needs { thorn.Runtime } fails { thorn.Problem } {
@@ -169,8 +176,8 @@ priv fn serve_command(args: Vec<str>) needs { thorn.Runtime } fails { thorn.Prob
         std.sys.Stdio.eprintln("thorn serve ${guide.usage}\n\n${guide.detail}")
         return
     }
-    let options = serve_options(args)?
-    provide { thorn.Silent } { thorn.open(settings()?)?.serve(options)? }
+    let (options, local_jobs) = serve_options(args)?
+    provide { thorn.Silent } { thorn.open(settings(local_jobs)?)?.serve(options)? }
 }
 
 @derive(std.Json)
@@ -206,7 +213,7 @@ priv fn peers_command(args: Vec<str>, json: bool) -> u8 needs { thorn.Machine, C
         list_peers(peers, width, json)
         return 0u8
     }
-    let opts = settings()?
+    let opts = settings(.None)?
     opts.peers = peers.clone()
     let engine = thorn.open(opts)?
     if verb == "probe" {

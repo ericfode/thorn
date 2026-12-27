@@ -19,7 +19,7 @@ else
     "node --test tests/global-cache.mjs tests/demand.mjs tests/builder-e2e.mjs tests/builder-vm.mjs")
   network=(./smoke.sh tests/portable.sh tests/embed-example.sh tests/bun.sh tests/go.sh tests/acceptance.sh tests/global-cache.sh)
 fi
-tests=("${offline[@]}" tests/peers.sh)
+tests=("${offline[@]}" tests/peers.sh tests/concurrency.sh)
 [[ ${1:-} == --network ]] && tests+=("${network[@]}")
 failed=0
 for test in "${tests[@]}"; do

@@ -1,7 +1,7 @@
 namespace embedding;
 
 // This host has no CLI dependency and owns its own error and progress policy.
-// The pid shows that events from parallel workers reach this process.
+// The pid identifies the coordinator that received each build event.
 layer Observe: thorn.Events needs { std.sys.Stdio, std.sys.Process } {
     fn emit(e: thorn.Progress) {
         if e.phase is .Build {
@@ -22,7 +22,9 @@ fn main() -> u8 {
                 server.serve(thorn.ServeOptions { max_jobs: 2 })?
             } else {
                 let program = std.sys.Env.arg(2) ?? fail thorn.problem("expected the consumer executable path")
-                exercise(base, program)?
+                provide { std.tasks.PoolTasks } {
+                    exercise(base, program, (std.sys.Env.arg(3) ?? "") == "overlap")?
+                }
             }
             0u8
         } catch {
@@ -35,7 +37,7 @@ fn require(ok: bool, reason: str) fails { thorn.Problem } {
     if !ok { fail thorn.problem(reason) }
 }
 
-fn exercise(base: str, program: str) needs { thorn.Machine } fails { thorn.Problem } {
+fn exercise(base: str, program: str, overlap: bool) needs { thorn.Machine, std.tasks.Tasks } fails { thorn.Problem } {
     let e = thorn.open(thorn.Options { home: "$base/one", bin: "$base/bin", registry: "$base/registry", offline: true })?
     let mirror = thorn.open(thorn.Options {
         home: "$base/catalog", registry_url: "$base/mirror", offline: true,
@@ -51,6 +53,7 @@ fn exercise(base: str, program: str) needs { thorn.Machine } fails { thorn.Probl
     let build = e.build(target)?
     require(build.built == 1 && build.outputs[0].slot == "out", "build")?
     let env = e.environment(target)?
+    defer { env.release() }
     require(env.build.reused == 1 && env.run(["hello"])?.stdout == "hello\n", "child")?
     let installed = e.install(["hello"])?
     require(installed[0].current == "hello@1.0.0", "install")?
@@ -69,7 +72,8 @@ fn exercise(base: str, program: str) needs { thorn.Machine } fails { thorn.Probl
     let other = thorn.open(thorn.Options { home: "$base/two", registry: "$base/registry", offline: true })?
     let restored = other.restore("$base/cache", packed.digest)?
     require(restored.added == 1 && other.build(target)?.reused == 1, "restore")?
-    require(other.gc(true)?.len() == 1 && e.gc(false)?.len() == 0, "isolated stores")?
+    exercise_leases(other, base, target)?
+    require(e.gc(false)?.len() == 0, "isolated stores")?
     let failure = try {
         let _ = e.build(thorn.Target { recipe: "$base/bad.js" })?
         false
@@ -84,13 +88,89 @@ fn exercise(base: str, program: str) needs { thorn.Machine } fails { thorn.Probl
     let launch = thorn.Target { recipe: "$base/launch.js" }
     let _ = e.build(launch)?
     let warm = e.environment(launch)?
+    defer { warm.release() }
     require(warm.run(["greet"])?.stdout == "hello\n", "warm launch")?
     require(warm.default_command("launch")? == "greet" && env.default_command("hello@1.0.0")? == "hello", "default command")?
-    let parallel = thorn.open(thorn.Options { home: "$base/parallel", registry: "$base/registry", offline: true, cores: 2 })?
-    require(parallel.build(thorn.Target { recipe: "$base/pair.js" })?.built == 2, "parallel")?
+    exercise_pair(base, overlap)?
     if std.os.linux() { require(warm.build.reused == 1, "skip build-only tool")? }
     exercise_peer(base, program, target)?
+    thorn.test_source_digest(base)?
     let _ = try std.sys.Stdio.write_out("host ${std.sys.Process.pid()}\n")
+}
+
+fn exists(path: str) -> bool needs { std.sys.Fs } fails { thorn.Problem } {
+    try { std.sys.Fs.exists(path)? } catch { _ => fail thorn.problem("cannot inspect $path") }
+}
+
+fn exercise_leases(e: thorn.Engine, base: str, target: thorn.Target) needs { thorn.Machine } fails { thorn.Problem } {
+    let env = e.environment(target)?
+    defer { env.release() }
+    let launch = e.launch(target, "")?
+    defer { launch.release() }
+    let path = env.build.roots[0].path
+    require(launch.command == "hello" && launch.build.roots[0].path == path, "prepared launch")?
+    let dead = e.build(thorn.Target { recipe: "$base/dead.js" })?
+    require(e.gc(true)?.len() == 1 && !exists(dead.roots[0].path)? && exists(path)?, "GC with live leases")?
+
+    env.release()
+    require(e.gc(true)?.len() == 0, "launch lease survives environment release")?
+
+    // Reacquire leases before the second releases to exercise descriptor reuse.
+    let next_env = e.environment(target)?
+    defer { next_env.release() }
+    env.release()
+    launch.release()
+    require(e.gc(true)?.len() == 0 && next_env.run(["hello"])?.stdout == "hello\n", "environment lease survives launch release")?
+
+    let next_launch = e.launch(target, "")?
+    defer { next_launch.release() }
+    launch.release()
+    next_env.release()
+    require(e.gc(true)?.len() == 0, "second release preserves the new launch lease")?
+
+    next_launch.release()
+    require(e.gc(true)?.len() == 1 && !exists(path)?, "GC after releasing both lease types")?
+}
+
+fn interval(path: str) -> (u64, u64) needs { std.sys.Fs } fails { thorn.Problem } {
+    let stamps = (std.sys.Fs.read_text("$path/interval") ?? fail thorn.problem("cannot read sandbox timestamps")).trim().split("\n")
+    require(stamps.len() == 2, "expected two sandbox timestamps")?
+    let start = std.text.parse_u64(stamps[0]) ?? fail thorn.problem("invalid sandbox start time")
+    let end = std.text.parse_u64(stamps[1]) ?? fail thorn.problem("invalid sandbox end time")
+    require(start < end, "sandbox end follows its start")?
+    (start, end)
+}
+
+fn exercise_pair(base: str, overlap: bool) needs { thorn.Machine, std.tasks.Tasks } fails { thorn.Problem } {
+    let parallel = thorn.open(thorn.Options {
+        home: "$base/parallel", registry: "$base/registry", offline: true,
+        cores: 2, local_jobs: if overlap { 2 } else { 1 },
+    })?
+    let target = thorn.Target { recipe: "$base/pair.js" }
+    let live = std.sync.Atomic.new<bool>(true)
+    let ticks = std.sync.Atomic.new<u64>(0)
+    scope(max_concurrency = 2) {
+        let background = fork {
+            while live.load(.Acquire) && !std.tasks.scope_cancelled() {
+                let _ = ticks.fetch_add(1u64, .Relaxed)
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+        let ready_by = std.sys.Clock.now() + 5_000_000_000u64
+        while ticks.load(.Relaxed) == 0 && std.sys.Clock.now() < ready_by { std.sys.Clock.sleep(std.time.millis(1)) }
+        let before = ticks.load(.Relaxed)
+        let result = try parallel.build(target)
+        let after = ticks.load(.Relaxed)
+        live.store(false, .Release)
+        std.tasks.Task.join_ok(move background)
+        let pair = result?
+        require(before > 0 && after > before, "host background task made progress during the build")?
+        require(pair.built == 2 && pair.reused == 0 && pair.roots.len() == 2, "two independent cold roots")?
+        let (a_start, a_end) = interval(pair.roots[0].path)?
+        let (b_start, b_end) = interval(pair.roots[1].path)?
+        if overlap { require(a_start < b_end && b_start < a_end, "independent sandbox intervals did not overlap")? }
+        else { require(a_end <= b_start || b_end <= a_start, "single-CPU sandbox intervals overlapped")? }
+    }
 }
 
 fn exercise_peer(base: str, program: str, target: thorn.Target) needs { thorn.Machine } fails { thorn.Problem } {
@@ -112,6 +192,7 @@ fn exercise_peer(base: str, program: str, target: thorn.Target) needs { thorn.Ma
     let build = client.build(target)?
     require(build.built == 1 && build.reused == 0 && build.roots[0].slot == "out", "embedded peer build")?
     let env = client.environment(target)?
+    defer { env.release() }
     require(env.build.reused == 1 && env.run(["hello"])?.stdout == "hello\n", "embedded peer output")?
 
     // Pack from a fresh store using a read-only peer configuration.

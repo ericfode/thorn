@@ -16,6 +16,7 @@ export BLOOD
 repo=$PWD
 cp examples/embed/workspace.blood "$tmp/"
 cp -R tests/embedding "$tmp/app"
+cp tests/source-digest.blood "$tmp/thorn/src/"
 cd "$tmp"
 ./thorn/build-app embedding.main consumer
 source "$repo/tests/lib.sh"
@@ -39,22 +40,28 @@ export default hello' >data/project.js
 echo 'export default thorn.build({
   name: "bad", script: "echo build diagnostic >&2; exit 7"
 })' >data/bad.js
-echo 'export default [
-  thorn.build({ name: "left", script: "echo left > $out/left" }),
-  thorn.build({ name: "right", script: "echo right > $out/right" }),
-]' >data/pair.js
+echo 'export default thorn.build({name: "dead", script: "true"})' >data/dead.js
+cat >data/pair.js <<'JS'
+function task(name) {
+  return thorn.build({name, script: 'date +%s > "$out/interval"; sleep 3; date +%s >> "$out/interval"'})
+}
+export default [task("left"), task("right")]
+JS
+if [[ $(uname -s) == Linux ]]; then cpus=$(nproc); else cpus=$(getconf _NPROCESSORS_ONLN); fi
+expectation=serial
+if (( cpus >= 2 )); then expectation=overlap; fi
 # No Thorn in PATH, no HOME, and deliberately wrong CLI configuration.
-env -i PATH=/empty THORN_HOME=invalid THORN_CORES=99 THORN_REGISTRY=/missing \
+env -i PATH=/empty THORN_HOME=invalid THORN_CORES=99 THORN_LOCAL_JOBS=invalid THORN_REGISTRY=/missing \
   THORN_PEERS_CONFIG=/missing THORN_PEERS=unknown \
-  ./consumer exercise "$tmp/data" "$tmp/consumer" >out 2>events || { cat events; exit 1; }
+  ./consumer exercise "$tmp/data" "$tmp/consumer" "$expectation" >out 2>events || { cat events; exit 1; }
 pid=$(sed -n 's/^host //p' out)
 [[ -n $pid ]]
-printf 'started:%s '$pid'\n' hello bad launch >expected
-head -3 events | cmp - expected
+printf 'started:%s '$pid'\n' hello dead bad launch >expected
+head -4 events | cmp - expected
 printf 'started:%s '$pid'\n' left right >expected
-sed -n '4,5p' events | sort | cmp - expected
+sed -n '5,6p' events | sort | cmp - expected
 printf 'started:loopback:hello %s\n' "$pid" >expected
-tail -n +6 events | cmp - expected
+tail -n +7 events | cmp - expected
 [[ $("$tmp/data/bin/hello") == hello ]]
 # Hosts reach the engine only through open().
 mkdir sealed
@@ -75,4 +82,4 @@ rm -rf sealed
 rm -rf app
 cp -R "$repo/examples/embed/app" app
 ./thorn/build-app demo.main demo
-echo "standalone Blood host and peer passed"
+echo "standalone Blood host, leases, local sandbox $expectation, source digest, and peer passed"

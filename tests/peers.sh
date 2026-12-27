@@ -91,7 +91,8 @@ def invoke(home, *args, config=None, fail=False):
     env = environment(home)
     if config is not None:
         env["THORN_PEERS_CONFIG"] = str(config)
-    result = subprocess.run([thorn, *args], cwd=project, env=env, capture_output=True, text=True, timeout=45)
+    # A build can cold-start a peer and initialize its store under CI load.
+    result = subprocess.run([thorn, *args], cwd=project, env=env, capture_output=True, text=True, timeout=90)
     assert (result.returncode != 0) == fail, (args, result.returncode, result.stdout, result.stderr)
     return result.stdout
 

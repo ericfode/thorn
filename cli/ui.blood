@@ -110,8 +110,8 @@ priv struct Guide { group: str, name: str, summary: str, usage: str, detail: str
 
 priv fn serve_guide() -> Guide {
     Guide { group:"Peers", name:"serve", summary:"Serve a remote builder over stdio",
-        usage:"[--max-jobs N] [--cache-only] [--allow-network]",
-        detail:"Serve one THP1 connection. Stdout carries the protocol and stderr carries diagnostics.\n--max-jobs N    Share up to N build jobs across server processes in this store (1–16, default 1).\n--cache-only    Serve verified cached records without building.\n--allow-network Permit network actions when the client also allows them.",
+        usage:"[--max-jobs N] [--local-jobs N] [--cache-only] [--allow-network]",
+        detail:"Serve one THP1 connection. Stdout carries the protocol and stderr carries diagnostics.\n--max-jobs N    Share up to N build jobs across server processes in this store (1–16, default 1).\n--local-jobs N  Override THORN_LOCAL_JOBS (1–16, defaults to available host CPUs).\n--cache-only    Serve verified cached records without building.\n--allow-network Permit network actions when the client also allows them.",
         examples:["--max-jobs 4", "--cache-only"] }
 }
 
@@ -169,7 +169,7 @@ priv fn guides() -> Vec<Guide> {
             usage:"[file.js] [--only address]", detail:"Update within the versions requested by your project.\n--only  Refresh just one package or import address.",
             examples:["--only node", ""] },
         Guide { group:"Cache", name:"gc", summary:"Preview unused local builds",
-            usage:"[--apply]", detail:"Keep installed packages, the previous profile and their dependencies.\n--apply  Delete the listed builds. Close running environments first.",
+            usage:"[--apply]", detail:"Keep both profiles, live environments and their dependencies.\n--apply  Delete unused builds.",
             examples:["", "--apply"] },
         Guide { group:"Cache", name:"pack", summary:"Export builds to a directory",
             usage:"directory [file.js | package…] [--platform target]", detail:"Write verified builds and their dependencies to a cache.\nThe printed SHA-256 identifies the cache index.",
@@ -223,6 +223,7 @@ priv fn help(topic: str) needs { thorn.Runtime, Console } fails { thorn.Problem 
         say("${ink(on,"2","Help")}  thorn help <command>    -h, --help    -V, --version")
         say("${ink(on,"2","JSON")}  --json prints results or errors for commands with structured output")
         say("${ink(on,"2","Quiet")} -q, --quiet suppresses progress output")
+        say("${ink(on,"2","Jobs")}  --local-jobs N overrides THORN_LOCAL_JOBS for the shared store (1–16)")
         say("${ink(on,"2","Exit")}  0 ok · 1 failed · 2 usage · 3 build failed · 130 cancelled\n")
         return
     }
@@ -234,7 +235,8 @@ priv fn help(topic: str) needs { thorn.Runtime, Console } fails { thorn.Problem 
         say("${ink(on,"36",usage.trim())}\n")
         for line in g.detail.split("\n") { say(line) }
         if peer_options != "" {
-            say("\n--peer NAME     Select a configured peer. Repeat to set peer order.")
+            say("\n--local-jobs N  Override THORN_LOCAL_JOBS (1–16, defaults to available host CPUs).")
+            say("--peer NAME     Select a configured peer. Repeat to set peer order.")
             say("--prefer-peer   Prefer a compatible peer for new builds.")
             say("--no-peers      Disable peers and skip loading their configuration.")
             say("Without --peer, use THORN_PEERS or the config's default list.")

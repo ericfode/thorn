@@ -2,6 +2,6 @@ Package {
     name: "embedding"
     entry: "embedding.main"
     deps: [Dep { name: "thorn", allow_ffi: true, caps: [.Fs, .Env, .Stdio, .Clock, .Random, .Net, .Process, .Tty] }]
-    caps: [.Fs, .Env, .Stdio, .Clock, .Random, .Net, .Process, .Tty]
+    caps: [.Fs, .Env, .Stdio, .Clock, .Random, .Net, .Process, .Tty, .Scheduler]
     ffi: .Some { value: Ffi {} }
 }

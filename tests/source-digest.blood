@@ -1,0 +1,80 @@
+namespace thorn;
+
+// library.sh copies this fixture into the SDK's thorn package to exercise the
+// private native-backed walkers through the standalone Blood host.
+priv fn require_source(ok: bool, detail: str) fails { Problem } {
+    if !ok { fail problem("source digest fixture: $detail") }
+}
+
+priv fn source_parity(source: str, staged: str, detail: str) -> str needs { Machine } fails { Problem } {
+    defer { clean(staged) }
+    copy(source, staged)?
+    let direct = normalized_digest(source)?
+    require_source(direct == digest(staged)?, "direct digest differs from COPY+PACK for $detail")?
+    require_source(!exists("$staged/.git")?, "COPY retained top-level .git")?
+    direct
+}
+
+priv fn source_mode(path: str, mode: u32) needs { Machine } fails { Problem } {
+    try { let _ = casket.CopySys.chmod(c(path)?, mode)? } catch { _ => fail problem("cannot chmod $path") }
+}
+
+priv fn source_stat(path: str) -> std.sys.Stat needs { Machine } fails { Problem } {
+    try { std.sys.Fs.stat(path)? } catch { _ => fail problem("cannot stat $path") }
+}
+
+priv fn source_mtime(path: str, stamp: std.time.Timestamp) needs { Machine } fails { Problem } {
+    try { std.sys.Fs.set_times(path, .Omit, .At { value: stamp })? } catch { _ => fail problem("cannot set mtime on $path") }
+}
+
+pub fn test_source_digest(base: str) needs { Machine } fails { Problem } {
+    let fixture = "$base/source-digest"
+    let source = "$fixture/worktree"
+    let staged = "$fixture/copied"
+    let plain = "$source/plain"
+    let executable = "$source/tool"
+    let nested = "$source/nested/.git/config"
+    defer { clean(fixture) }
+
+    mkdir("$source/empty")?
+    mkdir("$source/nested/.git")?
+    write(plain, "before\n")?
+    write(executable, "#!/bin/sh\nexit 0\n")?
+    write(nested, "nested\n")?
+    source_mode(plain, 384u32)?
+    source_mode(executable, 448u32)?
+    link_to("plain", "$source/link")?
+    let original = source_parity(source, staged, "files, executable, link and empty directory")?
+
+    mkdir("$source/.git")?
+    write("$source/.git/config", "main checkout\n")?
+    require_source(source_parity(source, staged, "root .git directory")? == original, "root .git directory changed digest")?
+    remove("$source/.git")?
+    write("$source/.git", "gitdir: /linked/worktree\n")?
+    require_source(source_parity(source, staged, "root .git file")? == original, "root .git file changed digest")?
+
+    remove("$source/empty")?
+    require_source(source_parity(source, staged, "removed empty directory")? != original, "empty directory was not hashed")?
+    mkdir("$source/empty")?
+    source_mode(executable, 384u32)?
+    require_source(source_parity(source, staged, "changed executable mode")? != original, "execute bit was not hashed")?
+    source_mode(executable, 448u32)?
+    remove("$source/link")?
+    link_to("tool", "$source/link")?
+    require_source(source_parity(source, staged, "changed symlink target")? != original, "symlink target was not hashed")?
+    remove("$source/link")?
+    link_to("plain", "$source/link")?
+    write(nested, "edited\n")?
+    require_source(source_parity(source, staged, "changed nested .git file")? != original, "nested .git was not hashed")?
+    write(nested, "nested\n")?
+
+    source_mtime(plain, std.time.Timestamp { ns: 1_700_000_000_123_456_789i64 })?
+    let before = source_stat(plain)?
+    require_source(source_parity(source, staged, "changed mtime only")? == original, "mtime changed digest")?
+    write_scratch(plain, "edited\n")?
+    source_mtime(plain, before.modified)?
+    let after = source_stat(plain)?
+    require_source(after.inode == before.inode && after.len == before.len && after.modified.ns == before.modified.ns,
+        "file identity, size or mtime changed during dirty edit")?
+    require_source(source_parity(source, staged, "same-size edit with restored mtime")? != original, "dirty edit was not hashed")?
+}

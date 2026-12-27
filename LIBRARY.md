@@ -44,6 +44,7 @@ let plan = engine.plan(target)?
 let build = engine.build(target)?
 let changes = engine.install(target.packages)?
 let env = engine.environment(target)?
+defer { env.release() }
 let child = env.run(["hello"])?
 ```
 
@@ -52,13 +53,10 @@ let child = env.run(["hello"])?
   { thorn.Problem }`. To receive progress, replace `thorn.Silent` with your
   own `thorn.Events` layer. See [the independent host test](tests/embedding/main.blood).
 - Call `if thorn.helper() is .Some { value } { return value }` before app
-  initialization. Casket starts a fresh copy of the host to enter the sandbox.
-  On Linux and macOS only this child redirects its streams to the build log.
-  On Windows the helper starts inside an AppContainer and inherits the caller's
-  standard handles, so Thorn temporarily redirects `STD_OUTPUT_HANDLE` and
-  `STD_ERROR_HANDLE` to `build.log` during each serial build step. A host that cannot
-  re-enter its main function can set `Options.helper` to the absolute path
-  of a dedicated executable implementing the same hook.
+  initialization. Thorn starts fresh worker processes and Casket enters the
+  sandbox in a helper. Build logs use child-specific streams. A host that
+  needs a separate helper can set `Options.helper` to the absolute path of an
+  executable implementing the same hook.
 - `home` is an absolute data directory. `bin` is required only for profile
   changes. Use a consistent `bin` for each store. `registry` selects a local
   checkout; otherwise `refresh()` fetches `registry_url` and the embedded
@@ -72,20 +70,23 @@ let child = env.run(["hello"])?
   and resolves relative recipe paths. For file targets, the lock lives beside
   the recipe. An empty target discovers `project.js`, `thorn.js` or `package.js`.
   `install` resolves package names independently of the current project's lock.
-- An engine is a configuration handle. Ordinary package operations acquire
-  and release the store lock, including on errors. `search`, `info`, `versions`,
-  `list` and a `gc` preview share it. Writers hold it exclusively. A call
-  that has to wait emits `Phase.Waiting` first. Don't call back into the same store from
-  a progress handler. Use `lock` to pin inputs across operations; a `Plan` is
-  an inspection result, not an executable snapshot.
-- The default is serial, with the caller owning signal handling. Linux
-  `cores > 1` is for single-threaded hosts: steps build in forked workers.
-  Events always reach your `thorn.Events` layer in the calling process; a
-  worker's events arrive when that step finishes. Darwin and Windows run
-  local steps serially. Remote jobs can run in parallel on any coordinator.
-- `Progress` carries facts, not display instructions: a phase, the step's
-  name, version and store key, its position in the plan, and a `message` for
-  `Miss` and `Warning`. A `Build` lasts until the next event.
+- An engine is a configuration handle. Ordinary operations share a home
+  barrier. Per-resource locks serialize publication, profile edits and
+  project lockfile commits. Same-key requests share execution and verify
+  the result. Applying GC takes the home barrier exclusively. Use `lock` to
+  pin inputs across operations and `plan` to inspect the graph.
+- `Options.cores` is the per-call CPU budget and defaults to one.
+  `Options.local_jobs` sets the shared budget for local and incoming peer
+  builds in one home. Zero selects the available host CPUs, which also cap
+  explicit values. The CLI maps `THORN_LOCAL_JOBS` and `--local-jobs N` to this
+  field. Cache hits, resolution and peer transfers consume no execution
+  permits. Independent steps use spawned worker processes.
+  The host owns its signal policy by default.
+- `Progress` includes the phase, step and peer information, and messages
+  for `Miss` and `Warning`. `Phase.Waiting` reports a `wait_reason` such as
+  `flight`, `store`, `local-slot` or `home`. Execution and reuse report a
+  step's elapsed wait in `waited_ms`. Events reach the coordinator's
+  `thorn.Events` layer. Keep callbacks free of calls into the same store.
 
 ## Operations
 
@@ -116,6 +117,12 @@ Use `Environment.command(args)` to customize a `std.sys.Command` instead.
 hosts that spawn or replace themselves; pass an empty command to select the
 default command of the first package. Interactive shell and process replacement
 are CLI decisions.
+
+`Environment` and `Launch` hold GC leases for their output closures. Defer
+`release()` at acquisition and keep the value until the last child or
+other consumer of its paths has finished. Both methods are idempotent
+and require `casket.Native`, which is part of `thorn.Machine`. A library
+host owns the lease descriptors while its children run.
 
 A `thorn.Problem` contains a message, a `kind` (`Usage`, `NotFound`,
 `NotInstalled`, `Offline`, `Unlocked`, `BuildFailed`, `Cancelled`,
@@ -197,9 +204,10 @@ engine.serve(thorn.ServeOptions { max_jobs: 2 })?
 ```
 
 Start one process per connection. Processes serving the same store share
-execution slots and must agree on capacity. Active requests hold a shared
-store lock and use per-record and per-source locks. Idle clients do not
-block GC. `ServeOptions.cache_only` allows only handshake, inventory and
+`ServeOptions.max_jobs` slots and use the same CPU permit pool as local
+builds. Configure the same `max_jobs` on every server process. Active
+requests share the home barrier and use per-record and per-source locks.
+Idle connections leave GC admission open. `ServeOptions.cache_only` allows only handshake, inventory and
 record reads. Every client with read access can request any record in that
 store. Writable clients can also submit commands and publish input records
 for other clients to reuse. Isolate stores across trust boundaries. The
