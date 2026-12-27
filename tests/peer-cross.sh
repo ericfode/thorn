@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 
 [[ $(uname -sm) == 'Darwin arm64' ]] || {
   echo 'skip: the cross-platform coordinator needs a Darwin arm64 host'
-  exit 0
+  exit 77
 }
 
 peer=${THORN_CROSS_PEER:-}
@@ -18,11 +18,12 @@ base=debian:bookworm-slim
 docker=
 if [[ -z $peer ]]; then
   docker=$(command -v docker || true)
-  if [[ -z $docker ]] || ! linux_arch=$("$docker" run --rm --platform linux/amd64 --network none "$base" uname -sm 2>&1) ||
+  # A first run can print image download progress to stderr.
+  if [[ -z $docker ]] || ! linux_arch=$("$docker" run --rm --platform linux/amd64 --network none "$base" uname -sm) ||
     [[ $linux_arch != 'Linux x86_64' ]]; then
     echo 'skip: Docker cannot run linux/amd64 and THORN_CROSS_PEER is unset'
     [[ -z ${linux_arch:-} ]] || printf '%s\n' "$linux_arch" >&2
-    exit 0
+    exit 77
   fi
 elif [[ ! $peer =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.@-]*$ ]]; then
   echo 'THORN_CROSS_PEER must be an SSH host alias or user@host' >&2

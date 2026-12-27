@@ -34,7 +34,7 @@ priv struct ProcessEntry { program: str, args: Vec<str> = [], env: Vec<str> = []
 @std.Json(deny_unknown_fields: true)
 priv struct PinEntry { platform: str, policy: str, shell: str, toolchain: str }
 
-priv struct PeerConfig { defaults: Vec<str> = [], peers: Vec<thorn.Peer> = [] }
+priv struct PeerConfig { defaults: Vec<thorn.Peer> = [], peers: Vec<thorn.Peer> = [] }
 priv struct PeerFlags { names: Vec<str> = [], disabled: bool = false, prefer: bool = false }
 
 priv fn decode_peer_config(bytes: [u8], path: str) -> PeerConfig fails { thorn.Problem } {
@@ -46,11 +46,8 @@ priv fn decode_peer_config(bytes: [u8], path: str) -> PeerConfig fails { thorn.P
     }
     if file.version != 1 { fail usage("unsupported peer config version ${file.version} in $path (expected 1)") }
     let peers: Vec<thorn.Peer> = []
-    let names: Vec<str> = []
     for entry in file.peers {
         let name = entry.name
-        if names.contains(name) { fail usage("duplicate peer $name in $path") }
-        names.push(name.clone())
         let endpoint = match (entry.ssh, entry.process) {
             (.Set { value }, .Unchanged) => thorn.PeerEndpoint.Ssh {
                 destination: value.destination.clone(), known_hosts: normalize_path(value.known_hosts), command: value.command.clone(),
@@ -73,7 +70,12 @@ priv fn decode_peer_config(bytes: [u8], path: str) -> PeerConfig fails { thorn.P
             allow_private: entry.allow_private, allow_network: entry.allow_network,
         })
     }
-    PeerConfig { defaults: file.defaults, peers }
+    // Listing and explicit selection must catch bad entries and stale defaults
+    // even if those peers are never passed to thorn.open.
+    try {
+        thorn.validate_peers(peers)?
+        PeerConfig { defaults: select_peers(peers, file.defaults)?, peers }
+    } catch { issue => fail usage("invalid peer config $path (${issue.message})") }
 }
 
 priv fn load_peer_config() -> PeerConfig needs { std.sys.Env, std.sys.Fs } fails { thorn.Problem } {
@@ -84,6 +86,8 @@ priv fn load_peer_config() -> PeerConfig needs { std.sys.Env, std.sys.Fs } fails
         let user = if home == "" && windows_host() { env("USERPROFILE") } else { home.clone() }
         if xdg == "" && user == "" { return PeerConfig {} }
         let dir = if xdg == "" { "$user/.config" } else { xdg.clone() }
+        // An implicit process endpoint must never come from the project cwd.
+        if !absolute_path(dir) { fail usage("expected an absolute peer configuration directory") }
         "$dir/thorn/peers.json"
     })
     let bytes = try { std.sys.Fs.read(path)? } catch {
@@ -103,6 +107,15 @@ priv fn named_peer(peers: Vec<thorn.Peer>, alias: str) -> thorn.Peer fails { tho
     fail usage("unknown peer $alias")
 }
 
+priv fn select_peers(peers: Vec<thorn.Peer>, names: Vec<str>) -> Vec<thorn.Peer> fails { thorn.Problem } {
+    let selected: Vec<thorn.Peer> = []
+    for alias in names {
+        for previous in selected { if previous.name == alias { fail usage("duplicate peer $alias") } }
+        selected.push(named_peer(peers, alias)?)
+    }
+    selected
+}
+
 priv fn build_peers(flags: PeerFlags) -> Vec<thorn.Peer> needs { std.sys.Env, std.sys.Fs } fails { thorn.Problem } {
     if flags.disabled {
         if flags.prefer || flags.names.len() != 0 { fail usage("--no-peers conflicts with --peer and --prefer-peer") }
@@ -116,10 +129,8 @@ priv fn build_peers(flags: PeerFlags) -> Vec<thorn.Peer> needs { std.sys.Env, st
             if alias != "" { list.push(alias) }
         }
         list
-    } else { config.defaults.clone() }
-    let selected: Vec<thorn.Peer> = []
-    for alias in names { selected.push(named_peer(config.peers, alias)?) }
-    selected
+    } else { return config.defaults }
+    select_peers(config.peers, names)?
 }
 
 priv fn peer_build_command(mode: str) -> bool {
@@ -131,6 +142,7 @@ priv fn peer_build_command(mode: str) -> bool {
 
 priv fn serve_options(args: Vec<str>) -> thorn.ServeOptions fails { thorn.Problem } {
     let options = thorn.ServeOptions {}
+    let jobs_set = false
     let i: u64 = 0
     while i < args.len() {
         let arg = args[i]
@@ -139,6 +151,8 @@ priv fn serve_options(args: Vec<str>) -> thorn.ServeOptions fails { thorn.Proble
             "--cache-only" => options.cache_only = true,
             "--allow-network" => options.allow_network = true,
             "--max-jobs" => {
+                if jobs_set { fail usage("specify --max-jobs only once") }
+                jobs_set = true
                 if i >= args.len() { fail usage("expected a value after --max-jobs") }
                 options.max_jobs = std.text.parse_u64(args[i]) ?? fail usage("--max-jobs must be an integer between 1 and 16")
                 i += 1

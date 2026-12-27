@@ -99,6 +99,10 @@ priv fn scan_arguments(mode: str, raw: Vec<str>) -> CliArgs {
                 if i == raw.len() || raw[i].starts_with("-") { parsed.error = "expected a name after --peer" }
                 else { parsed.peers.names.push(raw[i].clone()); i += 1 }
             },
+            "--max-jobs" | "--cache-only" | "--allow-network" => {
+                parsed.error = "$value applies only to thorn serve"
+                if value == "--max-jobs" && i < raw.len() && !raw[i].starts_with("-") { i += 1 }
+            },
             _ => {
                 if mode == "versions" && value == "--all" { parsed.all = true; continue }
                 if mode == "upgrade" && value == "--allow-downgrade" { parsed.downgrade = true; continue }

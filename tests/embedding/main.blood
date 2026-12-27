@@ -99,6 +99,8 @@ fn exercise_peer(base: str, program: str, target: thorn.Target) needs { thorn.Ma
         name: "loopback", platform: platform.clone(),
         endpoint: .Process { program: program.clone(), args: ["serve", "$base/peer"], env: ["PATH=/empty"] },
     }
+    let duplicate = try { thorn.validate_peers([peer.clone(), peer.clone()])?; false } catch { err => err.kind is .Usage }
+    require(duplicate, "duplicate peer alias")?
     let client = thorn.open(thorn.Options {
         home: "$base/peer-client", registry: "$base/registry", cache: false,
         peers: [peer.clone()], prefer_peer: true,

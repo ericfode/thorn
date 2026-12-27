@@ -335,7 +335,7 @@ thorn build examples/cross/package.js --platform linux-arm64
 
 ## Use a remote builder
 
-Thorn can reuse a peer's verified cache or send a build step to a compatible builder. On the client, put the peers you trust in `${XDG_CONFIG_HOME:-$HOME/.config}/thorn/peers.json` or set `THORN_PEERS_CONFIG` to a specific file. A missing default file means no peers.
+Thorn can reuse a peer's verified cache or send a build step to a compatible builder. On the client, put the peers you trust in `${XDG_CONFIG_HOME:-$HOME/.config}/thorn/peers.json` or set `THORN_PEERS_CONFIG` to a specific file. A missing default file means no peers. An explicit file must exist. Treat this file like executable code because it can start local processes.
 
 ```json
 {
@@ -361,13 +361,15 @@ Thorn can reuse a peer's verified cache or send a build step to a compatible bui
 }
 ```
 
-Each entry requires `name`, the builder's `platform`, and exactly one endpoint.
+Each entry requires a unique `name`, the builder's `platform` (`linux-amd64`, `darwin-arm64` or `windows-amd64`), and exactly one endpoint. Names start with a letter or underscore and contain up to 64 ASCII letters, digits, underscores or hyphens.
 
-- `ssh` requires `destination` (an SSH alias or `user@host`). Optional `known_hosts` is an absolute path. Optional `command` is an array of command words that defaults to `["thorn", "serve"]`.
+- `ssh` requires `destination` (an SSH alias or `user@host`). Set `known_hosts` to a literal absolute path to override SSH's user host-key file. An empty or omitted path keeps the SSH configuration. Optional `command` is an array of simple command words that defaults to `["thorn", "serve"]`. Shell quoting and expansions are rejected.
 - `process` requires an absolute `program`. Its optional `args` and `env` arrays default to empty. The `KEY=VALUE` entries replace the child environment.
-- `max_jobs` defaults to 1. `cache_only`, `allow_private` and `allow_network` default to false. An optional `pin` fixes the builder fingerprint. Copy the `builder` object with `platform`, `policy`, `shell` and `toolchain` from a trusted `thorn peers probe NAME --json`.
+- `max_jobs` ranges from 1 to 16 and defaults to 1. `cache_only`, `allow_private` and `allow_network` default to false. An optional `pin` fixes the builder fingerprint. Copy the `builder` object with `platform`, `policy`, `shell` and `toolchain` from a trusted `thorn peers probe NAME --json`.
 
-`default` is an ordered list of aliases and defaults to `[]`. For commands that build, repeat `--peer NAME` to set an explicit order, or use `THORN_PEERS=name1,name2` to override `default`. Use `--no-peers` to bypass peer configuration entirely. `--prefer-peer` favors a compatible remote builder on a cache miss. `thorn peers` lists all configured peers, `thorn peers probe linux-box` checks one, and `thorn peers status --json` probes every alias.
+`default` is an ordered list of aliases and defaults to `[]`. Thorn validates the whole file, including unused entries and defaults. Lists must name distinct configured peers. `thorn peers` lists all configured peers, `thorn peers probe linux-box` checks one, and `thorn peers status --json` probes every alias.
+
+For `build`, `pack`, `run`, `shell`, `install`, `sync`, `lock` and `update`, repeated `--peer NAME` flags override `THORN_PEERS=name1,name2`, which overrides `default`. An empty `THORN_PEERS` selects no peers. `--prefer-peer` favors a compatible remote builder on a cache miss. Use `--no-peers` to bypass peer configuration entirely. It conflicts with `--peer` and `--prefer-peer`. Put Thorn flags before the package in `thorn run` or before the `--` that introduces an explicit command.
 
 On the builder, install Thorn for a dedicated account with its own store. Add a restricted key to that account's `authorized_keys`, substituting the client's public key.
 
@@ -386,7 +388,7 @@ Host thorn-linux
     UserKnownHostsFile ~/.ssh/thorn_known_hosts
 ```
 
-Thorn uses strict host-key checking and disables SSH forwarding. Use the same server job limit for every connection to one store. Add `--cache-only` to the forced command to serve existing records without accepting builds.
+Thorn uses SSH batch mode, enforces strict host-key checking and disables forwarding. Use the same server job limit for every builder connection to one store. `thorn serve` reserves stdout for THP1 and sends diagnostics to stderr. Add `--cache-only` to the forced command to serve existing records without accepting uploads or builds.
 
 On a Mac, build and export Linux outputs for a Linux machine.
 
@@ -399,7 +401,11 @@ thorn restore ./linux-cache "$digest"
 
 Thorn can store and pack foreign output on the client. Running or installing it requires a compatible host. Offline foreign packing needs an explicit builder pin or the fingerprint remembered from an earlier connection.
 
-Treat each peer as a trusted software producer and give clients access only to a store they may read. Thorn verifies identities, content digests and runtime references. Build provenance depends on trusting the peer and its transport. `allow_private` permits disclosure and transfer of private inputs and their dependent records. Network actions require both client `allow_network` and server `--allow-network`. `THORN_OFFLINE=1` disables outgoing peer connections. `THORN_CACHE=0` disables the signed global cache while keeping peer use enabled.
+Treat each peer as a trusted software producer. Thorn verifies identities, content digests and runtime references. Build provenance depends on trusting the peer and its transport. Disabling peers leaves previously imported records in the local store. Any authorized client can read any record in the server's store. A writable client can submit build commands and supply records that other clients will reuse. Share a writable store only among mutually trusted clients.
+
+`allow_private` permits disclosure of resolved project and delegated actions, Git and local snapshots, private inputs and their dependent records, including inventory IDs. Ordinary registry recipes are eligible for sharing by default, including those from a custom `THORN_REGISTRY` checkout. Use `--no-peers` if that registry is confidential.
+
+Network actions **on the peer** require both client `allow_network` and server `--allow-network`. The coordinator can still fetch pinned archives and upload them, or execute a native step locally. `THORN_OFFLINE=1` disables outgoing peer connections. `THORN_CACHE=0` disables the signed global cache while keeping peer use enabled.
 
 ## Share a binary cache
 

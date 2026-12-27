@@ -112,8 +112,8 @@ the Mac.
 An Apple silicon coordinator can [use a Linux AMD64 peer](LIBRARY.md#peer-builders-and-caches)
 for steps with `runsOn: "linux-amd64"`. It resolves recipes and pins sources
 on the Mac. The Linux builder supplies its own runtime fingerprint, executes
-the resolved steps and audits Linux binaries. The target ABI can differ
-from the builder platform. For example, a Linux AMD64 builder can produce
+the resolved steps and audits binaries produced by script and run steps.
+The target ABI can differ from the builder platform. A Linux AMD64 builder can produce
 Linux ARM64 output. Native Darwin scripts still require an exact runtime
 and CLT match to offload. Multiple peer jobs can run concurrently while
 local Darwin jobs remain serial.

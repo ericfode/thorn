@@ -6,7 +6,8 @@ cd "$(dirname "$0")/.."
 mkdir -p .cache || exit 1
 test_config=$(mktemp -d "$PWD/.cache/test-config.XXXXXXXX") || exit 1
 trap 'rm -rf "$test_config"' EXIT
-# Keep the developer's default peer configuration out of the suite.
+# Some tests set their own HOME without sourcing lib.sh.
+unset THORN_PEERS THORN_PEERS_CONFIG
 export XDG_CONFIG_HOME=$test_config
 if [[ $(uname -s) == Darwin ]]; then
   offline=(tests/macos.sh tests/profile.sh tests/deps.sh tests/stage-install.sh tests/audit-libs.sh)
@@ -22,12 +23,11 @@ tests=("${offline[@]}" tests/peers.sh)
 [[ ${1:-} == --network ]] && tests+=("${network[@]}")
 failed=0
 for test in "${tests[@]}"; do
-  bash -c "$test" >".cache/all.log" 2>&1
+  bash -c "$test" >"$test_config/all.log" 2>&1
   case $? in
     0) echo "pass $test" ;;
-    77) echo "skip $test: $(tail -1 .cache/all.log)" ;;
-    *) echo "FAIL $test"; tail -20 .cache/all.log; failed=1 ;;
+    77) echo "skip $test: $(tail -1 "$test_config/all.log")" ;;
+    *) echo "FAIL $test"; tail -20 "$test_config/all.log"; failed=1 ;;
   esac
 done
-rm -f .cache/all.log
 exit $failed

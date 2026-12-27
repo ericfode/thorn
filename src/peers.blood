@@ -88,7 +88,9 @@ priv fn ssh_word(value: str, extra: str) -> bool {
     true
 }
 
-priv fn validate_peers(peers: Vec<Peer>) fails { Problem } {
+/// Check a complete peer configuration without opening a store or connecting.
+/// Engine construction applies the same checks to the selected peers.
+pub fn validate_peers(peers: Vec<Peer>) fails { Problem } {
     let names: Vec<str> = []
     for p in peers {
         if !word(p.name) || names.contains(p.name) { fail usage("invalid or duplicate peer: ${p.name}") }
@@ -104,9 +106,11 @@ priv fn validate_peers(peers: Vec<Peer>) fails { Problem } {
                     fail usage("invalid SSH destination for ${p.name}")
                 }
                 if known_hosts != "" && (!is_absolute(known_hosts) || !clean_arg(known_hosts) ||
-                    known_hosts.contains("\n") || known_hosts.contains("\r") || known_hosts.contains("\"")) {
-                    fail usage("expected absolute known_hosts path for ${p.name}")
+                    known_hosts.contains("\n") || known_hosts.contains("\r") || known_hosts.contains("\"") ||
+                    known_hosts.contains("${"$"}{")) {
+                    fail usage("expected a literal absolute known_hosts path for ${p.name}")
                 }
+                if command.len() != 0 && command[0].starts_with("-") { fail usage("invalid SSH command for ${p.name}") }
                 for arg in command {
                     if !ssh_word(arg, "/._-=+:@") { fail usage("invalid SSH command for ${p.name}") }
                 }

@@ -233,24 +233,27 @@ test "peer SSH command pins host checking and excludes forwarding and ambient cr
             "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
         ]
         let expected = options.clone()
-        for arg in ["thorn@builder.example", "thorn", "serve"] { expected.push(arg.clone()) }
+        for arg in ["--", "thorn@builder.example", "thorn", "serve"] { expected.push(arg.clone()) }
         let default_cmd = peer_command(peer)
         assert default_cmd.program == "ssh"
         assert default_cmd.args == expected
         assert (default_cmd.env ?? []) == ["HOME=/home/fixture", "PATH=/usr/bin"]
 
-        let hosts = if windows_host() { "C:/thorn/known_hosts" } else { "/thorn/known_hosts" }
+        let hosts = if windows_host() { "C:/thorn/known hosts" } else { "/thorn/known hosts" }
         peer.endpoint = .Ssh {
-            destination: "builder-alias", known_hosts: hosts.clone(),
+            destination: "builder-alias", known_hosts: "$hosts # %h",
             command: ["/opt/thorn/bin/thorn", "serve", "--cache-only"],
         }
         validate_peers([peer.clone()])?
-        let custom_args: Vec<str> = ["-o", "UserKnownHostsFile=$hosts", "builder-alias", "/opt/thorn/bin/thorn", "serve", "--cache-only"]
+        let custom_args: Vec<str> = ["-o", "UserKnownHostsFile=\"$hosts # %%h\"", "--", "builder-alias", "/opt/thorn/bin/thorn", "serve", "--cache-only"]
         for arg in custom_args {
             options.push(arg.clone())
         }
         let custom = peer_command(peer)
         assert custom.args == options
+        peer.endpoint = .Ssh { destination: "builder-alias", command: ["-o", "User=other"] }
+        let bad = try { validate_peers([peer])?; false } catch { err => err.kind is .Usage }
+        assert bad
     }
 }
 

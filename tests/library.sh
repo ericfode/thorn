@@ -45,6 +45,7 @@ echo 'export default [
 ]' >data/pair.js
 # No Thorn in PATH, no HOME, and deliberately wrong CLI configuration.
 env -i PATH=/empty THORN_HOME=invalid THORN_CORES=99 THORN_REGISTRY=/missing \
+  THORN_PEERS_CONFIG=/missing THORN_PEERS=unknown \
   ./consumer exercise "$tmp/data" "$tmp/consumer" >out 2>events || { cat events; exit 1; }
 pid=$(sed -n 's/^host //p' out)
 [[ -n $pid ]]

@@ -20,9 +20,13 @@ priv fn peer_command(peer: Peer) -> std.sys.Command needs { std.sys.Env } {
                 std.sys.arg(mut cmd, option)
             }
             if known_hosts != "" {
+                // OpenSSH parses -o as a config line, including word splitting,
+                // comments and percent expansion, even with an argv transport.
+                let file = known_hosts.replace("\\", "\\\\").replace("%", "%%")
                 std.sys.arg(mut cmd, "-o")
-                std.sys.arg(mut cmd, "UserKnownHostsFile=$known_hosts")
+                std.sys.arg(mut cmd, "UserKnownHostsFile=\"$file\"")
             }
+            std.sys.arg(mut cmd, "--")
             std.sys.arg(mut cmd, destination)
             if command.len() == 0 {
                 std.sys.arg(mut cmd, "thorn")

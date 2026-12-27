@@ -34,6 +34,7 @@ probe = r'''thorn.build({
   name: "peer-probe",
   source: "./src",
   script: `
+    echo loopback-stdout
     echo loopback-build >&2
     cat message > "$out/message"
     mkdir -p "$out/bin"
@@ -172,6 +173,22 @@ inspect_config["peers"].append({**cache_peer, "name": "cache-peer"})
 config.write_text(json.dumps(inspect_config))
 listing = invoke("inspection", "peers", "list", config=config)
 assert "loopback" in listing and "cache-peer" in listing and platform in listing, listing
+bad_config = work / "invalid-config.json"
+for overrides in (
+    {"default": ["missing"]},
+    {"default": ["loopback", "loopback"]},
+    {"peers": [cache_peer, cache_peer]},
+    {"peers": [cache_peer, {"name": "unused", "platform": platform, "ssh": {"destination": "-bad"}}]},
+):
+    bad_config.write_text(json.dumps({**inspect_config, **overrides}))
+    for args in (("peers", "list"), ("build", "--peer", "loopback", "hello.js")):
+        issue = json.loads(invoke("invalid", *args, "--json", config=bad_config, fail=True))
+        assert issue["kind"] == "Usage" and bad_config.name in issue["message"], issue
+for args in (("--no-peers", "--peer", "loopback"), ("--no-peers", "--prefer-peer"),
+             ("--peer", "loopback", "--peer", "loopback"), ("--peer", "unknown")):
+    issue = json.loads(invoke("invalid", "build", *args, "--json", "hello.js", config=config, fail=True))
+    assert issue["kind"] == "Usage", issue
+assert not stats.exists() and not cache_stats.exists()
 default_config = work / "xdg" / "thorn" / "peers.json"
 default_config.parent.mkdir(parents=True)
 default_config.write_text(config.read_text())
@@ -186,6 +203,12 @@ assert status["max_jobs"] == 2 and not status["cache_only"], statuses
 assert cache_status["name"] == "cache-peer" and cache_status["cache_only"], statuses
 assert request_types(check_upload(stats, source_uploads=0, record_uploads=0, builds=0)) == ["hello", "hello"]
 assert request_types(check_upload(cache_stats, source_uploads=0, record_uploads=0, builds=0)) == ["hello"]
+for args in (("--help",), ("--json",), ("--peer", "loopback"), ("--max-jobs",), ("--max-jobs", "0"),
+             ("--max-jobs", "17"), ("--max-jobs", "0", "--max-jobs", "1"), ("--", "--cache-only")):
+    response = subprocess.run([thorn, "serve", *args], cwd=project, env=environment("serve-options"),
+                              input=b"", capture_output=True, timeout=10)
+    assert response.returncode == (0 if args == ("--help",) else 2), response
+    assert not response.stdout and response.stderr, response
 malformed = subprocess.run([thorn, "serve"], cwd=project, env=environment("bad-frame"),
                            input=struct.pack(">4sIQ", b"BAD!", 2, 0) + b"{}", capture_output=True, timeout=10)
 assert malformed.returncode != 0 and not malformed.stdout and b"THP1" in malformed.stderr, malformed
@@ -213,6 +236,9 @@ run_output = invoke("remote-client", "run", "--peer", "loopback", "hello.js", "-
 assert run_output == "loopback-ok\n", run_output
 direct_output = invoke("remote-client", "run", "--peer", "loopback", "hello", "--json", config=config)
 assert direct_output == "hello\n", direct_output
+child_flags = ["--peer", "child", "--no-peers", "--prefer-peer", "--max-jobs", "2", "--cache-only", "--allow-network", "--json"]
+forwarded = invoke("remote-client", "run", "--no-peers", "hello", "--", "echo", *child_flags, config=bad_config)
+assert forwarded == " ".join(child_flags) + "\n", forwarded
 print("peer commands, private-source policy, matching IDs, and fragmented build passed")
 
 config, stats = configure("warm", "builder")

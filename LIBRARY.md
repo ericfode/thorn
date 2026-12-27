@@ -130,6 +130,8 @@ It never updates an ordinary embedding host.
 
 Pass an ordered list of [`thorn.Peer` values](src/peers.blood) to `open`.
 The list defaults to empty. The host owns configuration and authentication.
+Use `thorn.validate_peers(peers)?` to check aliases, endpoints, pins and job
+limits without opening a store. `open` validates the selected peers again.
 
 ```blood
 let peer = thorn.Peer {
@@ -146,7 +148,8 @@ let result = engine.pack(cache, thorn.Target {
 ```
 
 `Ssh` uses strict host key checking, batch mode, no TTY and no forwarding.
-Set `known_hosts` to an absolute file or configure a pinned SSH alias.
+Set `known_hosts` to a literal absolute file to override `UserKnownHostsFile`
+or leave it empty to use a pinned SSH alias.
 An empty `command` runs `thorn serve`. A custom vector of simple command
 words can select an embedding host. Keep the remote account and store
 dedicated to authorized clients. A forced command can restrict that account
@@ -170,12 +173,15 @@ carry `peer`, `sent_bytes` and `received_bytes` for each binary payload.
 `PeerLog` carries a bounded log tail in `message`. An ambiguous disconnect
 triggers a check for a published result. Thorn never blindly resubmits it.
 
-Treat each peer as a trusted producer. Verification binds the result to
-the requested identity, input digests and canonical tree. It cannot prove
+Treat each peer as a trusted producer. Before executing a step, the server
+checks the supplied input digests against its store. For cache hits the
+client checks the requested identity (including input IDs), the blob and
+canonical tree digests, and runtime references. These checks cannot prove
 that the producer followed the recipe. Peer records carry no public cache
-signature. Set `allow_private` only when the peer may receive project or
-delegated recipes, Git or local snapshots, private inputs and their derived
-records. The default also withholds their inventory IDs. A client with
+signature. Set `allow_private` only when the peer may receive resolved
+project or delegated actions, Git or local snapshots, private inputs and
+their derived records. The default also withholds their inventory IDs.
+Setting `Options.registry` alone does not make a registry private. A client with
 `cache_only` set only reads. Both sides must enable `allow_network` for
 peer downloads or network-enabled actions.
 
@@ -195,8 +201,10 @@ execution slots and must agree on capacity. Active requests hold a shared
 store lock and use per-record and per-source locks. Idle clients do not
 block GC. `ServeOptions.cache_only` allows only handshake, inventory and
 record reads. Every client with read access can request any record in that
-store. The server executes resolved actions directly and never evaluates
-caller JavaScript or dispatches to another peer.
+store. Writable clients can also submit commands and publish input records
+for other clients to reuse. Isolate stores across trust boundaries. The
+server executes resolved actions directly and never evaluates caller
+JavaScript or dispatches to another peer.
 
 `build` and `restore` can retain outputs whose builder or target differs
 from the host. Those records keep their canonical bytes in `files/` with
