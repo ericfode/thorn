@@ -1,26 +1,42 @@
 namespace thorn_cli;
 
 fn main() -> u8 {
-    provide { thorn.Native, std.mem.Arena, thorn.UpgradeSys, Console } {
+    provide { thorn.Native, std.mem.Arena } {
         if thorn.helper() is .Some { value } { return value }
-        Console.init()
-        try {
-            provide { Renderer } { cli()? }
-            settle()
-            0u8
-        } catch {
-            thorn.Problem { message, kind, hint, step, diagnostic, exit_code } => {
+        let mode = std.sys.Env.arg(0) ?? "--help"
+        let raw = arguments()
+        if mode == "serve" {
+            return try { serve_command(raw)?; 0u8 } catch {
+                thorn.Problem { message, kind, hint, step, diagnostic, .. } => {
+                    if diagnostic != "" { std.sys.Stdio.eprintln(diagnostic) }
+                    let detail = if step == "" { message.clone() } else { "$step: $message" }
+                    std.sys.Stdio.eprintln("thorn: $detail")
+                    if hint != "" { std.sys.Stdio.eprintln("thorn: $hint") }
+                    status(kind)
+                },
+            }
+        }
+        provide { thorn.UpgradeSys, Console } {
+            Console.init()
+            let parsed = scan_arguments(mode, raw)
+            try {
+                let code = provide { Renderer } { dispatch(mode, parsed)? }
                 settle()
-                if diagnostic != "" { log(diagnostic) }
-                if json_requested() {
-                    say(pretty(std.json.encode(thorn.Problem {
-                        message: message.clone(), kind, hint: hint.clone(), step: step.clone(),
-                        diagnostic: diagnostic.clone(), exit_code: exit_code.clone(),
-                    })))
-                }
-                report(if step == "" { message.clone() } else { "$step: $message" }, hint)
-                status(kind)
-            },
+                code
+            } catch {
+                thorn.Problem { message, kind, hint, step, diagnostic, exit_code } => {
+                    settle()
+                    if diagnostic != "" { log(diagnostic) }
+                    if parsed.json {
+                        say(pretty(std.json.encode(thorn.Problem {
+                            message: message.clone(), kind, hint: hint.clone(), step: step.clone(),
+                            diagnostic: diagnostic.clone(), exit_code: exit_code.clone(),
+                        })))
+                    }
+                    report(if step == "" { message.clone() } else { "$step: $message" }, hint)
+                    status(kind)
+                },
+            }
         }
     }
 }
@@ -35,20 +51,63 @@ priv fn status(kind: thorn.Fault) -> u8 {
     }
 }
 
-/// Same rule as cli(): flags end at --, or at run's package without --.
-priv fn json_requested() -> bool needs { std.sys.Env } {
+priv fn arguments() -> Vec<str> needs { std.sys.Env } {
     let args: Vec<str> = []
     let i: u64 = 1
     while std.sys.Env.arg(i) is .Some { value } {
         args.push(value.clone())
         i += 1
     }
-    let direct = (std.sys.Env.arg(0) ?? "") == "run" && !args.contains("--")
-    for value in args {
-        if value == "--" || (direct && !value.starts_with("-")) { return false }
-        if value == "--json" { return true }
+    args
+}
+
+priv struct CliArgs {
+    args: Vec<str> = []
+    command: Vec<str> = []
+    peers: PeerFlags = PeerFlags {}
+    direct: bool
+    help: bool = false
+    json: bool = false
+    all: bool = false
+    downgrade: bool = false
+    quiet: bool = false
+    error: str = ""
+}
+
+/// Scan once for both dispatch and error formatting. Without --, run passes
+/// everything after its package to the child. A flag's value is not a package.
+priv fn scan_arguments(mode: str, raw: Vec<str>) -> CliArgs {
+    let run = mode == "run"
+    let parsed = CliArgs { direct: run && !raw.contains("--") }
+    let flags = true
+    let i: u64 = 0
+    while i < raw.len() {
+        let value = raw[i]
+        i += 1
+        if !flags {
+            if run { parsed.command.push(value.clone()) } else { parsed.args.push(value.clone()) }
+            continue
+        }
+        match value {
+            "--" => { flags = false; if !run { parsed.args.push(value.clone()) } },
+            "-h" | "--help" => parsed.help = true,
+            "--json" => parsed.json = true,
+            "-q" | "--quiet" => parsed.quiet = true,
+            "--no-peers" => parsed.peers.disabled = true,
+            "--prefer-peer" => parsed.peers.prefer = true,
+            "--peer" => {
+                if i == raw.len() || raw[i].starts_with("-") { parsed.error = "expected a name after --peer" }
+                else { parsed.peers.names.push(raw[i].clone()); i += 1 }
+            },
+            _ => {
+                if mode == "versions" && value == "--all" { parsed.all = true; continue }
+                if mode == "upgrade" && value == "--allow-downgrade" { parsed.downgrade = true; continue }
+                if parsed.direct && !value.starts_with("-") { flags = false }
+                parsed.args.push(value.clone())
+            },
+        }
     }
-    false
+    parsed
 }
 
 priv fn settings() -> thorn.Options needs { thorn.Runtime } fails { thorn.Problem } {
@@ -63,7 +122,7 @@ priv fn settings() -> thorn.Options needs { thorn.Runtime } fails { thorn.Proble
         std.sys.Env.var("XDG_DATA_HOME") ?? "$user/.local/share"
     }
     let base = normalize_path(std.sys.Env.var("THORN_HOME") ?? "$data/thorn")
-    if !absolute_path(base) {
+    if !absolute_path(base) || (user == "" && env("THORN_HOME") == "") {
         fail usage(if windows_host() { "set USERPROFILE or THORN_HOME to an absolute path" } else { "set HOME or THORN_HOME to an absolute path" })
     }
     let cores = std.text.parse_u64(std.sys.Env.var("THORN_CORES") ?? "4") ?? 0
@@ -87,47 +146,35 @@ priv fn settings() -> thorn.Options needs { thorn.Runtime } fails { thorn.Proble
     opts
 }
 
-priv fn cli() needs { thorn.Machine, thorn.UpgradeSys, Console } fails { thorn.Problem } {
-    let mode = std.sys.Env.arg(0) ?? "--help"
+priv fn dispatch(mode: str, parsed: CliArgs) -> u8 needs { thorn.Machine, thorn.UpgradeSys, Console } fails { thorn.Problem } {
     if mode == "--help" || mode == "-h" || mode == "help" {
         help(std.sys.Env.arg(1) ?? "")?
-        return
+        return 0u8
     }
-    if mode == "-V" || mode == "--version" { say("thorn ${thorn.version()}"); return }
+    if mode == "-V" || mode == "--version" { say("thorn ${thorn.version()}"); return 0u8 }
     let known = false
     for guide in guides() { if guide.name == mode { known = true } }
     if !known { fail unknown(mode) }
-    let raw: Vec<str> = []
-    let i: u64 = 1
-    while std.sys.Env.arg(i) is .Some { value } {
-        raw.push(value.clone())
-        i += 1
+    if parsed.help { help(mode)?; return 0u8 }
+    if parsed.error != "" { fail usage(parsed.error) }
+    if parsed.json && (mode == "run" || mode == "shell") { fail usage("--json does not apply to thorn $mode") }
+    if !peer_build_command(mode) && (parsed.peers.disabled || parsed.peers.prefer || parsed.peers.names.len() != 0) {
+        fail usage("peer selection flags do not apply to thorn $mode")
     }
-    // Without --, run passes everything after the package to its command.
-    let direct = mode == "run" && !raw.contains("--")
-    let args: Vec<str> = []
-    let command: Vec<str> = []
-    let flags = true
-    let json = false
-    let all = false
-    let downgrade = false
-    let quiet = false
-    for value in raw {
-        if !flags { if mode == "run" { command.push(value.clone()) } else { args.push(value.clone()) }; continue }
-        if value == "--" { flags = false; if mode != "run" { args.push(value.clone()) }; continue }
-        if value == "-h" || value == "--help" { help(mode)?; return }
-        if value == "--json" { json = true; continue }
-        if value == "-q" || value == "--quiet" { quiet = true; continue }
-        if mode == "versions" && value == "--all" { all = true; continue }
-        if mode == "upgrade" && value == "--allow-downgrade" { downgrade = true; continue }
-        if direct && !value.starts_with("-") { flags = false }
-        args.push(value.clone())
-    }
-    if json && (mode == "run" || mode == "shell") { fail usage("--json does not apply to thorn $mode") }
-    Console.configure(if quiet { 1i32 } else { 0i32 }, if mode == "run" { 1i32 } else { 0i32 })
+    Console.configure(if parsed.quiet { 1i32 } else { 0i32 }, if mode == "run" { 1i32 } else { 0i32 })
+    if mode == "peers" { return peers_command(parsed.args, parsed.json)? }
+    cli(mode, parsed)?
+    0u8
+}
+
+priv fn cli(mode: str, parsed: CliArgs) needs { thorn.Machine, thorn.UpgradeSys, Console } fails { thorn.Problem } {
+    let args = parsed.args
+    let command = parsed.command.clone()
+    let direct = parsed.direct
+    let json = parsed.json
     if mode == "upgrade" {
         if args.len() != 0 { fail usage_hint("expected no arguments", "try thorn help upgrade") }
-        let (state, version) = match thorn.upgrade(env("THORN_OFFLINE") == "1", downgrade)? {
+        let (state, version) = match thorn.upgrade(env("THORN_OFFLINE") == "1", parsed.downgrade)? {
             .Current { version } => ("current", version.clone()),
             .Deferred { version } => ("deferred", version.clone()),
             .Updated { version } => ("updated", version.clone()),
@@ -147,6 +194,10 @@ priv fn cli() needs { thorn.Machine, thorn.UpgradeSys, Console } fails { thorn.P
         fail usage(if windows_host() { "USERPROFILE is not set" } else { "HOME is not set" })
     }
     let opts = settings()?
+    if peer_build_command(mode) {
+        opts.peers = build_peers(parsed.peers)?
+        opts.prefer_peer = parsed.peers.prefer
+    }
     let engine = thorn.open(opts)?
     if mode == "gc" {
         let apply = args.len() == 1 && args[0] == "--apply"
@@ -202,7 +253,7 @@ priv fn cli() needs { thorn.Machine, thorn.UpgradeSys, Console } fails { thorn.P
     if mode == "versions" {
         let found = engine.versions(args[0])?
         if json { say(pretty(std.json.encode(found))); return }
-        show_versions(args[0], found, all)
+        show_versions(args[0], found, parsed.all)
         return
     }
     if mode == "restore" {

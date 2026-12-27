@@ -1,0 +1,251 @@
+namespace thorn_cli;
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct PeerFile {
+    version: u64
+    @std.Json(rename: "default") defaults: Vec<str> = []
+    peers: Vec<PeerEntry>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct PeerEntry {
+    name: str
+    platform: str
+    ssh: std.FieldPatch<SshEntry> = .Unchanged
+    process: std.FieldPatch<ProcessEntry> = .Unchanged
+    max_jobs: u64 = 1
+    cache_only: bool = false
+    allow_private: bool = false
+    allow_network: bool = false
+    pin: std.FieldPatch<PinEntry> = .Unchanged
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct SshEntry { destination: str, known_hosts: str = "", command: Vec<str> = [] }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ProcessEntry { program: str, args: Vec<str> = [], env: Vec<str> = [] }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct PinEntry { platform: str, policy: str, shell: str, toolchain: str }
+
+priv struct PeerConfig { defaults: Vec<str> = [], peers: Vec<thorn.Peer> = [] }
+priv struct PeerFlags { names: Vec<str> = [], disabled: bool = false, prefer: bool = false }
+
+priv fn decode_peer_config(bytes: [u8], path: str) -> PeerConfig fails { thorn.Problem } {
+    let options = std.json.ParseOptions { surrogates: .Reject }
+    let file = try {
+        std.json.Doc.parse_bytes_with(bytes, options)?.decode<PeerFile>()?
+    } catch {
+        err => fail usage("invalid peer config $path (${err.format_in(bytes)})"),
+    }
+    if file.version != 1 { fail usage("unsupported peer config version ${file.version} in $path (expected 1)") }
+    let peers: Vec<thorn.Peer> = []
+    let names: Vec<str> = []
+    for entry in file.peers {
+        let name = entry.name
+        if names.contains(name) { fail usage("duplicate peer $name in $path") }
+        names.push(name.clone())
+        let endpoint = match (entry.ssh, entry.process) {
+            (.Set { value }, .Unchanged) => thorn.PeerEndpoint.Ssh {
+                destination: value.destination.clone(), known_hosts: normalize_path(value.known_hosts), command: value.command.clone(),
+            },
+            (.Unchanged, .Set { value }) => thorn.PeerEndpoint.Process {
+                program: value.program.clone(), args: value.args.clone(), env: value.env.clone(),
+            },
+            _ => fail usage("peer $name in $path requires exactly one ssh or process object"),
+        }
+        let pin: Option<thorn.PeerBuilder> = match entry.pin {
+            .Unchanged => .None,
+            .Clear => fail usage("peer $name in $path requires an object for pin"),
+            .Set { value } => .Some { value: thorn.PeerBuilder {
+                platform: value.platform.clone(), policy: value.policy.clone(), shell: value.shell.clone(), toolchain: value.toolchain.clone(),
+            } },
+        }
+        peers.push(thorn.Peer {
+            name: name.clone(), platform: entry.platform.clone(), endpoint, pin,
+            max_jobs: entry.max_jobs, cache_only: entry.cache_only,
+            allow_private: entry.allow_private, allow_network: entry.allow_network,
+        })
+    }
+    PeerConfig { defaults: file.defaults, peers }
+}
+
+priv fn load_peer_config() -> PeerConfig needs { std.sys.Env, std.sys.Fs } fails { thorn.Problem } {
+    let explicit = std.sys.Env.var("THORN_PEERS_CONFIG")
+    let path = normalize_path(explicit ?? {
+        let xdg = env("XDG_CONFIG_HOME")
+        let home = env("HOME")
+        let user = if home == "" && windows_host() { env("USERPROFILE") } else { home.clone() }
+        if xdg == "" && user == "" { return PeerConfig {} }
+        let dir = if xdg == "" { "$user/.config" } else { xdg.clone() }
+        "$dir/thorn/peers.json"
+    })
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound {
+                if explicit is .None { return PeerConfig {} }
+                fail usage("THORN_PEERS_CONFIG points to a missing file at $path")
+            }
+            fail thorn.fault(.Io, "cannot read peer config $path (${kind.message()})", "")
+        },
+    }
+    decode_peer_config(bytes.view_of(), path)?
+}
+
+priv fn named_peer(peers: Vec<thorn.Peer>, alias: str) -> thorn.Peer fails { thorn.Problem } {
+    for peer in peers { if peer.name == alias { return peer.clone() } }
+    fail usage("unknown peer $alias")
+}
+
+priv fn build_peers(flags: PeerFlags) -> Vec<thorn.Peer> needs { std.sys.Env, std.sys.Fs } fails { thorn.Problem } {
+    if flags.disabled {
+        if flags.prefer || flags.names.len() != 0 { fail usage("--no-peers conflicts with --peer and --prefer-peer") }
+        return []
+    }
+    let config = load_peer_config()?
+    let names = if flags.names.len() != 0 { flags.names.clone() } else if std.sys.Env.var("THORN_PEERS") is .Some { value } {
+        let list: Vec<str> = []
+        for field in value.split(",") {
+            let alias = field.trim()
+            if alias != "" { list.push(alias) }
+        }
+        list
+    } else { config.defaults.clone() }
+    let selected: Vec<thorn.Peer> = []
+    for alias in names { selected.push(named_peer(config.peers, alias)?) }
+    selected
+}
+
+priv fn peer_build_command(mode: str) -> bool {
+    match mode {
+        "build" | "pack" | "run" | "shell" | "install" | "sync" | "lock" | "update" => true,
+        _ => false,
+    }
+}
+
+priv fn serve_options(args: Vec<str>) -> thorn.ServeOptions fails { thorn.Problem } {
+    let options = thorn.ServeOptions {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        match arg {
+            "--cache-only" => options.cache_only = true,
+            "--allow-network" => options.allow_network = true,
+            "--max-jobs" => {
+                if i >= args.len() { fail usage("expected a value after --max-jobs") }
+                options.max_jobs = std.text.parse_u64(args[i]) ?? fail usage("--max-jobs must be an integer between 1 and 16")
+                i += 1
+            },
+            _ => fail usage_hint("unexpected serve argument $arg", "try thorn help serve"),
+        }
+    }
+    options
+}
+
+priv fn serve_command(args: Vec<str>) needs { thorn.Runtime } fails { thorn.Problem } {
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        let guide = serve_guide()
+        std.sys.Stdio.eprintln("thorn serve ${guide.usage}\n\n${guide.detail}")
+        return
+    }
+    let options = serve_options(args)?
+    provide { thorn.Silent } { thorn.open(settings()?)?.serve(options)? }
+}
+
+@derive(std.Json)
+priv struct ListedPeer {
+    name: str
+    platform: str
+    transport: str
+    max_jobs: u64
+    cache_only: bool
+    allow_private: bool
+    allow_network: bool
+}
+
+@derive(std.Json)
+priv struct FailedProbe { name: str, platform: str, error: thorn.Problem }
+
+priv fn peers_command(args: Vec<str>, json: bool) -> u8 needs { thorn.Machine, Console } fails { thorn.Problem } {
+    let verb = if args.len() == 0 { "list" } else { args[0].clone() }
+    match verb {
+        "list" | "status" => if args.len() > 1 { fail usage("usage: thorn peers $verb [--json]") },
+        "probe" => if args.len() != 2 { fail usage("usage: thorn peers probe NAME [--json]") },
+        _ => fail usage_hint("expected peers list, probe NAME, or status", "try thorn help peers"),
+    }
+    let config = load_peer_config()?
+    let peers: Vec<thorn.Peer> = if verb == "probe" { [named_peer(config.peers, args[1])?] } else { config.peers.clone() }
+    if peers.len() == 0 {
+        say(if json { "[]" } else { "No peers configured." })
+        return 0u8
+    }
+    let width: u64 = 6
+    for peer in peers { if peer.name.len + 2 > width { width = peer.name.len + 2 } }
+    if verb == "list" {
+        list_peers(peers, width, json)
+        return 0u8
+    }
+    let opts = settings()?
+    opts.peers = peers.clone()
+    let engine = thorn.open(opts)?
+    if verb == "probe" {
+        let result = engine.probe_peer(args[1])?
+        if json { say(pretty(std.json.encode(result))) }
+        else { peer_status_heading(width); show_peer_status(result, width) }
+        return 0u8
+    }
+    let results = std.json.Writer.new()
+    if json { results.begin_array() } else { peer_status_heading(width) }
+    let failed = false
+    for peer in peers {
+        try {
+            let result = engine.probe_peer(peer.name)?
+            if json { results.value(result) } else { show_peer_status(result, width) }
+        } catch {
+            error => {
+                if error.kind is .Cancelled { fail error }
+                failed = true
+                if json { results.value(FailedProbe { name: peer.name.clone(), platform: peer.platform.clone(), error }) }
+                else { say("${pad(peer.name,width)}${pad(peer.platform,17)}unavailable (${error.message})") }
+            },
+        }
+    }
+    if json { results.end_array(); say(pretty(results.finish())) }
+    if failed { 1u8 } else { 0u8 }
+}
+
+priv fn list_peers(peers: Vec<thorn.Peer>, width: u64, json: bool) needs { thorn.Runtime, Console } {
+    let list: Vec<ListedPeer> = []
+    if !json { say("${pad("PEER",width)}${pad("PLATFORM",17)}${pad("TRANSPORT",11)}JOBS") }
+    for peer in peers {
+        let transport = if peer.endpoint is .Ssh { .. } { "ssh" } else { "process" }
+        if json {
+            list.push(ListedPeer {
+                name: peer.name.clone(), platform: peer.platform.clone(), transport, max_jobs: peer.max_jobs,
+                cache_only: peer.cache_only, allow_private: peer.allow_private, allow_network: peer.allow_network,
+            })
+        } else {
+            let mode = if peer.cache_only { " (cache only)" } else { "" }
+            say("${pad(peer.name,width)}${pad(peer.platform,17)}${pad(transport,11)}${peer.max_jobs}$mode")
+        }
+    }
+    if json { say(pretty(std.json.encode(list))) }
+}
+
+priv fn peer_status_heading(width: u64) needs { thorn.Runtime, Console } {
+    say("${pad("PEER",width)}${pad("PLATFORM",17)}${pad("JOBS",10)}${pad("MODE",13)}NETWORK")
+}
+
+priv fn show_peer_status(peer: thorn.PeerStatus, width: u64) needs { thorn.Runtime, Console } {
+    let jobs = "${peer.busy}/${peer.max_jobs}"
+    let mode = if peer.cache_only { "cache only" } else { "builder" }
+    let network = if peer.allow_network { "allowed" } else { "off" }
+    say("${pad(peer.name,width)}${pad(peer.builder.platform,17)}${pad(jobs,10)}${pad(mode,13)}$network")
+}

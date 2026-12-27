@@ -60,6 +60,13 @@ priv fn pad(value: str, width: u64) -> str {
     "$value${std.text.repeat(" ", width-value.len)}"
 }
 
+priv fn transfer_size(bytes: u64) -> str {
+    for (unit, size) in [("GiB", 1073741824u64), ("MiB", 1048576u64), ("KiB", 1024u64)] {
+        if bytes >= size { return "${bytes/size}.${(bytes%size)*10/size} $unit" }
+    }
+    "$bytes B"
+}
+
 priv fn heading(title: str, detail: str) needs { thorn.Runtime, Console } {
     let on = color(1)
     say("\n${ink(on,"1",title)}  ${ink(on,"2",detail)}\n")
@@ -100,6 +107,13 @@ priv fn report(message: str, hint: str) needs { thorn.Runtime, Console } {
 
 /// A command's short description is shared between the overview and its own help.
 priv struct Guide { group: str, name: str, summary: str, usage: str, detail: str, examples: Vec<str> }
+
+priv fn serve_guide() -> Guide {
+    Guide { group:"Peers", name:"serve", summary:"Serve a remote builder over stdio",
+        usage:"[--max-jobs N] [--cache-only] [--allow-network]",
+        detail:"Serve one THP1 connection. Stdout carries the protocol and stderr carries diagnostics.\n--max-jobs N    Share up to N build jobs across server processes in this store (1–16, default 1).\n--cache-only    Serve verified cached records without building.\n--allow-network Permit network actions when the client also allows them.",
+        examples:["--max-jobs 4", "--cache-only"] }
+}
 
 priv fn guides() -> Vec<Guide> {
     [
@@ -158,11 +172,16 @@ priv fn guides() -> Vec<Guide> {
             usage:"[--apply]", detail:"Keep installed packages, the previous profile and their dependencies.\n--apply  Delete the listed builds. Close running environments first.",
             examples:["", "--apply"] },
         Guide { group:"Cache", name:"pack", summary:"Export builds to a directory",
-            usage:"directory [file.js | package…]", detail:"Write verified builds and their dependencies to a cache.\nThe printed SHA-256 identifies the cache index.",
+            usage:"directory [file.js | package…] [--platform target]", detail:"Write verified builds and their dependencies to a cache.\nThe printed SHA-256 identifies the cache index.",
             examples:["./cache project.js"] },
         Guide { group:"Cache", name:"restore", summary:"Import a verified cache",
             usage:"directory-or-url sha256", detail:"Use a local directory or HTTPS URL and a trusted digest.\nRestore into a compatible store on this platform.",
             examples:["./cache \"${"$"}digest\""] },
+        Guide { group:"Peers", name:"peers", summary:"List or probe configured builders",
+            usage:"[list | probe NAME | status] [--json]",
+            detail:"List configured peers by default. Probe one alias or use status to probe them all.\nSet THORN_PEERS_CONFIG to override the default config at\n${"$"}{XDG_CONFIG_HOME:-${"$"}HOME/.config}/thorn/peers.json.",
+            examples:["", "probe linux-box", "status --json"] },
+        serve_guide(),
     ]
 }
 
@@ -202,17 +221,24 @@ priv fn help(topic: str) needs { thorn.Runtime, Console } fails { thorn.Problem 
         }
         say("\n${ink(on,"2","Try")}   thorn shell postgres node@25")
         say("${ink(on,"2","Help")}  thorn help <command>    -h, --help    -V, --version")
-        say("${ink(on,"2","JSON")}  --json prints any command's result, or its error, as JSON")
-        say("${ink(on,"2","Quiet")} -q, --quiet suppress progress output")
+        say("${ink(on,"2","JSON")}  --json prints results or errors for commands with structured output")
+        say("${ink(on,"2","Quiet")} -q, --quiet suppresses progress output")
         say("${ink(on,"2","Exit")}  0 ok · 1 failed · 2 usage · 3 build failed · 130 cancelled\n")
         return
     }
     for g in guides() {
         if g.name != topic { continue }
         heading("thorn $topic",g.summary)
-        let usage = "thorn $topic ${g.usage}"
+        let peer_options = if peer_build_command(topic) { " [peer options]" } else { "" }
+        let usage = "thorn $topic$peer_options ${g.usage}"
         say("${ink(on,"36",usage.trim())}\n")
         for line in g.detail.split("\n") { say(line) }
+        if peer_options != "" {
+            say("\n--peer NAME     Select a configured peer. Repeat to set peer order.")
+            say("--prefer-peer   Prefer a compatible peer for new builds.")
+            say("--no-peers      Disable peers and skip loading their configuration.")
+            say("Without --peer, use THORN_PEERS or the config's default list.")
+        }
         say("\n${ink(on,"1","Examples")}")
         for args in g.examples {
             let example = "thorn $topic $args"

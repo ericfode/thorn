@@ -24,12 +24,22 @@ priv layer Renderer: thorn.Events needs { thorn.Runtime, Console } {
     fn emit(update: thorn.Progress) {
         if Console.quiet() != 0 && !(update.phase is .Warning) { return }
         let name = if update.version == "" { update.subject.clone() } else { "${update.subject}@${update.version}" }
-        let detail = if update.key == "" { name.clone() } else { "$name ${update.key[0..12]}" }
+        let build = if update.key == "" { name.clone() } else { "$name ${update.key[0..12]}" }
+        let detail = if update.peer == "" { build.clone() } else { "$build via ${update.peer}" }
         let verbose = env("THORN_VERBOSE") == "1"
         let run = Console.run_mode() != 0
         Console.pulse(0)
         match update.phase {
-            .Transfer | .PeerLog => (),
+            .Transfer => {
+                let counts: Vec<str> = []
+                if update.sent_bytes > 0 { counts.push("${transfer_size(update.sent_bytes)} sent") }
+                if update.received_bytes > 0 { counts.push("${transfer_size(update.received_bytes)} received") }
+                if counts.len() != 0 { progress("transfer", "${update.peer}  ${std.text.join(counts, " · ")}") }
+            },
+            .PeerLog => {
+                let peer = if update.peer == "" { update.subject.clone() } else { update.peer.clone() }
+                for line in update.message.trim_end().split("\n") { log("[$peer] $line") }
+            },
             .Warning => log("thorn: ${update.message}"),
             .Miss => if verbose { log("cache miss: $detail: ${update.message}") },
             .Waiting => progress("waiting","for another Thorn process to release the store lock"),

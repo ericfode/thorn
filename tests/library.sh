@@ -7,8 +7,11 @@ tmp=$(mktemp -d "$PWD/.cache/library.XXXXXXXX")
 trap 'find "$tmp" -type d -exec chmod u+w {} +; rm -rf "$tmp"' EXIT
 ./build.sh --library "$tmp/thorn"
 # Run the compiler from a copy: Blood rewrites permissions in its own std-store.
-cp -a --reflink=auto "$(dirname "$(dirname "$(<"$tmp/thorn/BLOOD")")")" "$tmp/blood"
-BLOOD="$tmp/blood/bin/blood"
+compiler=$(realpath "$(command -v "$(<"$tmp/thorn/BLOOD")")")
+toolchain=$(dirname "$compiler")
+if [[ ${toolchain##*/} == bin ]]; then toolchain=$(dirname "$toolchain"); fi
+cp -a "$toolchain" "$tmp/blood"
+BLOOD="$tmp/blood/${compiler#"$toolchain/"}"
 export BLOOD
 repo=$PWD
 cp examples/embed/workspace.blood "$tmp/"
@@ -42,18 +45,19 @@ echo 'export default [
 ]' >data/pair.js
 # No Thorn in PATH, no HOME, and deliberately wrong CLI configuration.
 env -i PATH=/empty THORN_HOME=invalid THORN_CORES=99 THORN_REGISTRY=/missing \
-  ./consumer "$tmp/data" >out 2>events || { cat events; exit 1; }
+  ./consumer exercise "$tmp/data" "$tmp/consumer" >out 2>events || { cat events; exit 1; }
 pid=$(sed -n 's/^host //p' out)
 [[ -n $pid ]]
 printf 'started:%s '$pid'\n' hello bad launch >expected
 head -3 events | cmp - expected
 printf 'started:%s '$pid'\n' left right >expected
-tail -n +4 events | sort | cmp - expected
+sed -n '4,5p' events | sort | cmp - expected
+printf 'started:loopback:hello %s\n' "$pid" >expected
+tail -n +6 events | cmp - expected
 [[ $("$tmp/data/bin/hello") == hello ]]
 # Hosts reach the engine only through open().
 mkdir sealed
-cp app/package.blood sealed/
-sed -i 's/name: "embedding"/name: "sealed"/; s/embedding.main/sealed.main/' sealed/package.blood
+sed 's/name: "embedding"/name: "sealed"/; s/embedding.main/sealed.main/' app/package.blood > sealed/package.blood
 cat >sealed/main.blood <<'BLOOD'
 namespace sealed;
 fn main() -> u8 {
@@ -61,13 +65,13 @@ fn main() -> u8 {
     0u8
 }
 BLOOD
-sed -i 's|"app"|"app", "sealed"|' workspace.blood
+sed -i.bak 's|"app"|"app", "sealed"|' workspace.blood
 if ./thorn/build-app sealed.main sealed >sealed.log 2>&1; then echo "Engine built outside open()"; exit 1; fi
 grep -q 'priv struct literal' sealed.log || { cat sealed.log; exit 1; }
-sed -i 's|"app", "sealed"|"app"|' workspace.blood
+mv workspace.blood.bak workspace.blood
 rm -rf sealed
 # LIBRARY.md's example host builds against the same SDK; tests/embed-example.sh runs it.
 rm -rf app
 cp -R "$repo/examples/embed/app" app
 ./thorn/build-app demo.main demo
-echo "standalone Blood host passed"
+echo "standalone Blood host and peer passed"

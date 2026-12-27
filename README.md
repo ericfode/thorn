@@ -45,7 +45,7 @@ thorn run node --help     # node's own help
 thorn run node -- npx --help
 ```
 
-In a terminal, `thorn plan` shows build order and `thorn versions node` groups releases by major. Use `thorn versions node --all` for every release; pipes get the full list, one release per line. Add `--json` to any command for its full result, or its error, as JSON on stdout. Progress goes to stderr; a warm `thorn run` stays quiet there when stderr is not a terminal, and `-q`/`--quiet` suppresses progress on any command. Set `NO_COLOR=1` for plain text or `THORN_VERBOSE=1` to keep each step in the log.
+In a terminal, `thorn plan` shows build order and `thorn versions node` groups releases by major. Use `thorn versions node --all` for every release; pipes get the full list, one release per line. Commands with structured output accept `--json` for the result or error on stdout. Progress goes to stderr. A warm `thorn run` stays quiet there when stderr is redirected, and `-q` or `--quiet` suppresses progress. Set `NO_COLOR=1` for plain text or `THORN_VERBOSE=1` to keep each step in the log.
 
 Thorn exits with 0 on success, 1 when an operation fails, 2 for a usage error, 3 when a build fails and 130 when it was cancelled. `thorn run` exits with the command's own status.
 
@@ -333,6 +333,74 @@ thorn build examples/cross/package.js --platform linux-arm64
 
 `thorn.platform` is what you're building **for**. `runsOn` is where the script executes. [The Go example](examples/cross/package.js) runs a generator on x86-64 and produces an ARM64 executable. Running that result needs an ARM-compatible machine or emulator.
 
+## Use a remote builder
+
+Thorn can reuse a peer's verified cache or send a build step to a compatible builder. On the client, put the peers you trust in `${XDG_CONFIG_HOME:-$HOME/.config}/thorn/peers.json` or set `THORN_PEERS_CONFIG` to a specific file. A missing default file means no peers.
+
+```json
+{
+  "version": 1,
+  "default": ["linux-box"],
+  "peers": [
+    {
+      "name": "linux-box",
+      "platform": "linux-amd64",
+      "ssh": { "destination": "thorn-linux" },
+      "max_jobs": 4
+    },
+    {
+      "name": "local-worker",
+      "platform": "darwin-arm64",
+      "process": {
+        "program": "/opt/thorn/bin/thorn",
+        "args": ["serve"],
+        "env": ["THORN_HOME=/var/tmp/thorn-worker"]
+      }
+    }
+  ]
+}
+```
+
+Each entry requires `name`, the builder's `platform`, and exactly one endpoint.
+
+- `ssh` requires `destination` (an SSH alias or `user@host`). Optional `known_hosts` is an absolute path. Optional `command` is an array of command words that defaults to `["thorn", "serve"]`.
+- `process` requires an absolute `program`. Its optional `args` and `env` arrays default to empty. The `KEY=VALUE` entries replace the child environment.
+- `max_jobs` defaults to 1. `cache_only`, `allow_private` and `allow_network` default to false. An optional `pin` fixes the builder fingerprint. Copy the `builder` object with `platform`, `policy`, `shell` and `toolchain` from a trusted `thorn peers probe NAME --json`.
+
+`default` is an ordered list of aliases and defaults to `[]`. For commands that build, repeat `--peer NAME` to set an explicit order, or use `THORN_PEERS=name1,name2` to override `default`. Use `--no-peers` to bypass peer configuration entirely. `--prefer-peer` favors a compatible remote builder on a cache miss. `thorn peers` lists all configured peers, `thorn peers probe linux-box` checks one, and `thorn peers status --json` probes every alias.
+
+On the builder, install Thorn for a dedicated account with its own store. Add a restricted key to that account's `authorized_keys`, substituting the client's public key.
+
+```text
+restrict,command="/usr/bin/env THORN_HOME=/srv/thorn /opt/thorn/bin/thorn serve --max-jobs 4" ssh-ed25519 <public-key> thorn-client
+```
+
+On the client, verify the server's host key through a trusted channel and put it in a pinned `known_hosts` file. Set `ssh.known_hosts` in the peer entry or use an SSH config alias such as this one.
+
+```sshconfig
+Host thorn-linux
+    HostName builder.example
+    User thorn-builder
+    IdentityFile ~/.ssh/thorn_builder
+    IdentitiesOnly yes
+    UserKnownHostsFile ~/.ssh/thorn_known_hosts
+```
+
+Thorn uses strict host-key checking and disables SSH forwarding. Use the same server job limit for every connection to one store. Add `--cache-only` to the forced command to serve existing records without accepting builds.
+
+On a Mac, build and export Linux outputs for a Linux machine.
+
+```sh
+thorn build --platform linux-amd64 --peer linux-box coreutils
+digest=$(thorn pack ./linux-cache --platform linux-amd64 --peer linux-box coreutils)
+# On Linux, after copying the cache and its index digest:
+thorn restore ./linux-cache "$digest"
+```
+
+Thorn can store and pack foreign output on the client. Running or installing it requires a compatible host. Offline foreign packing needs an explicit builder pin or the fingerprint remembered from an earlier connection.
+
+Treat each peer as a trusted software producer and give clients access only to a store they may read. Thorn verifies identities, content digests and runtime references. Build provenance depends on trusting the peer and its transport. `allow_private` permits disclosure and transfer of private inputs and their dependent records. Network actions require both client `allow_network` and server `--allow-network`. `THORN_OFFLINE=1` disables outgoing peer connections. `THORN_CACHE=0` disables the signed global cache while keeping peer use enabled.
+
 ## Share a binary cache
 
 ```sh
@@ -459,8 +527,11 @@ PsychoScript fetches its pinned regex package at build time. Set `BLOOD_REPO` to
 ./build.sh
 tests/all.sh            # offline tests
 tests/all.sh --network  # also download packages and use the production cache
+tests/peer-cross.sh     # Linux AMD64 to macOS to Linux via Docker or THORN_CROSS_PEER
 ```
 
 Offline on Linux: `tests/cli.sh`, `catalog.sh`, `discover.sh`, `registry.sh`, `releases.sh`, `private.sh`, `profile.sh`, `sysroot.sh`, `deps.sh`, `stage-install.sh`, `relocation.sh`, `scheduler.sh`, `cores.sh`, `gc.sh`, `rpath.sh`, `audit-libs.sh`, `launch.sh`, `lock.sh`, `fetch.sh` (network steps against a loopback server, lock and machine pins), `import-version.sh`, `imports.sh`, `archive.sh`, `library.sh` (also builds the [embedding example](LIBRARY.md)), `upgrade.sh` and `cache-trust.sh` (both relink an isolated copy against a loopback HTTPS origin and disposable keys), and `node --test tests/global-cache.mjs tests/demand.mjs` for the cache Workers. Networked: `./smoke.sh`, `tests/portable.sh`, `bun.sh` and `go.sh` (fetch steps against the npm registry and the Go module proxy), `acceptance.sh` (fast cross-compilation and package checks) and `global-cache.sh`, which needs live production records and skips when they haven't been published for the current build keys. `tests/slow-acceptance.sh` is an opt-in full source-build acceptance test that runs `environment.sh`, the Node source builds and source-built Go cross-compilation; `tests/all.sh --network` does not run it. On macOS, `tests/all.sh` runs `macos.sh`, `profile.sh`, `deps.sh`, `stage-install.sh` and `audit-libs.sh`, plus `macos-tools.sh` with `--network`. Tests ignore inherited `THORN_*` settings ([tests/lib.sh](tests/lib.sh)); a platform-specific test exits 77 when skipped.
 
 The [five-tool environment](examples/project.js) exercises Git, Python, Node, PostgreSQL and ripgrep, and `tests/slow-acceptance.sh` verifies it. The routine tests cover scoped overrides, Git locking, using a cached build offline, real shared libraries and cross-compilation. See [Releasing](RELEASING.md) for the local build and publication process.
+
+The offline suite on both hosts runs `tests/peers.sh` using Python 3 and local subprocess peers. Run `tests/peer-cross.sh` on macOS for the foreign build and restore round trip. It uses an AMD64 Docker container or an SSH destination in `THORN_CROSS_PEER` with a matching Linux AMD64 Thorn on its PATH and shell access for disposable test stores.

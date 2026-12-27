@@ -1,0 +1,140 @@
+namespace thorn_cli;
+
+test "peer config decodes SSH, process defaults, and a builder pin" {
+    let json = "{
+        \"version\": 1, \"default\": [\"pinned\", \"local\"], \"peers\": [
+            {\"name\":\"plain\", \"platform\":\"linux-amd64\", \"ssh\":{\"destination\":\"build@box\"}},
+            {\"name\":\"pinned\", \"platform\":\"linux-amd64\", \"max_jobs\":4,
+             \"cache_only\":true, \"allow_private\":true, \"allow_network\":true,
+             \"ssh\":{\"destination\":\"build-alias\", \"known_hosts\":\"/keys/known_hosts\", \"command\":[\"/opt/thorn\", \"serve\"]},
+             \"pin\":{\"platform\":\"linux-amd64\", \"policy\":\"thorn:linux-v5\", \"shell\":\"\", \"toolchain\":\"\"}},
+            {\"name\":\"local\", \"platform\":\"darwin-arm64\",
+             \"process\":{\"program\":\"/opt/thorn\", \"args\":[\"serve\"], \"env\":[\"THORN_HOME=/tmp/test\"]}},
+            {\"name\":\"bare\", \"platform\":\"darwin-arm64\", \"process\":{\"program\":\"/opt/fixture\"}}
+        ]}"
+    let config = decode_peer_config(std.bytes.of_str(json).view_of(), "peers.json")?
+    assert config.defaults.len() == 2 && config.defaults[0] == "pinned" && config.defaults[1] == "local"
+    assert config.peers.len() == 4
+    let plain = config.peers[0]
+    assert plain.max_jobs == 1 && !plain.cache_only && !plain.allow_private && !plain.allow_network
+    assert plain.pin is .None
+    assert match plain.endpoint {
+        .Ssh { destination, known_hosts, command } => destination == "build@box" && known_hosts == "" && command.len() == 0,
+        _ => false,
+    }
+    let pinned = config.peers[1]
+    assert pinned.max_jobs == 4 && pinned.cache_only && pinned.allow_private && pinned.allow_network
+    assert match pinned.endpoint {
+        .Ssh { destination, known_hosts, command } =>
+            destination == "build-alias" && known_hosts == "/keys/known_hosts" && command.len() == 2 && command[0] == "/opt/thorn",
+        _ => false,
+    }
+    assert match pinned.pin {
+        .Some { value } =>
+            value.platform == "linux-amd64" && value.policy == "thorn:linux-v5" && value.shell == "" && value.toolchain == "",
+        _ => false,
+    }
+    assert match config.peers[2].endpoint {
+        .Process { program, args, env } =>
+            program == "/opt/thorn" && args.len() == 1 && args[0] == "serve" && env.len() == 1 && env[0] == "THORN_HOME=/tmp/test",
+        _ => false,
+    }
+    assert match config.peers[3].endpoint {
+        .Process { program, args, env } => program == "/opt/fixture" && args.len() == 0 && env.len() == 0,
+        _ => false,
+    }
+    let empty = decode_peer_config(b"{\"version\":1,\"peers\":[]}", "peers.json")?
+    assert empty.defaults.len() == 0
+}
+
+test "peer config rejects malformed JSON, unknown fields, and absent or ambiguous endpoints" {
+    for json in [
+        "{",
+        "{\"version\":2,\"peers\":[]}",
+        "{\"version\":1,\"peers\":[],\"extra\":false}",
+        "{\"version\":1,\"peers\":[{\"name\":\"box\",\"platform\":\"linux-amd64\"}]}",
+        "{\"version\":1,\"peers\":[{\"name\":\"box\",\"platform\":\"linux-amd64\",\"ssh\":{\"destination\":\"box\"},\"process\":{\"program\":\"/bin/box\"}}]}",
+        "{\"version\":1,\"peers\":[{\"name\":\"box\",\"platform\":\"linux-amd64\",\"ssh\":{\"destination\":\"box\"},\"process\":null}]}",
+        "{\"version\":1,\"peers\":[{\"name\":\"box\",\"platform\":\"linux-amd64\",\"ssh\":{\"destination\":\"box\"},\"max_job\":2}]}",
+        "{\"version\":1,\"peers\":[{\"name\":\"box\",\"platform\":\"linux-amd64\",\"process\":{\"program\":\"/bin/box\",\"argv\":[]}}]}",
+        "{\"version\":1,\"peers\":[{\"name\":\"box\",\"platform\":\"linux-amd64\",\"ssh\":{\"destination\":\"box\",\"unknown\":1}}]}",
+        "{\"version\":1,\"peers\":[{\"name\":\"box\",\"platform\":\"linux-amd64\",\"ssh\":{\"destination\":\"box\"},\"pin\":{\"platform\":\"linux-amd64\",\"policy\":\"thorn:linux-v5\",\"shell\":\"\",\"toolchain\":\"\",\"extra\":\"\"}}]}",
+    ] {
+        let rejected = try {
+            let _ = decode_peer_config(std.bytes.of_str(json).view_of(), "/config/peers.json")?
+            false
+        } catch { issue => issue.kind is .Usage && issue.message.contains("/config/peers.json") }
+        assert rejected
+    }
+}
+
+priv fn selection_error(flags: PeerFlags) -> str needs { std.sys.Env, std.sys.Fs } {
+    try { let _ = build_peers(flags)?; "" } catch { issue => issue.message.clone() }
+}
+
+test "peer selection honors no-peers, ordered flags, environment, and config defaults" {
+    provide { std.sim.SimEnvStore, std.sim.SimSysEnv, std.sim.SimDisk, std.sys.SimFs } {
+        std.sim.EnvCtrl.set("HOME", "/home")
+        assert build_peers(PeerFlags {})?.len() == 0
+        let json = "{
+            \"version\":1, \"default\":[\"one\"], \"peers\":[
+                {\"name\":\"one\", \"platform\":\"linux-amd64\", \"ssh\":{\"destination\":\"one\"}},
+                {\"name\":\"two\", \"platform\":\"linux-amd64\", \"ssh\":{\"destination\":\"two\"}}
+            ]}"
+        std.sys.Fs.make_dir_all("/home/.config/thorn")?
+        std.sys.Fs.write("/home/.config/thorn/peers.json", std.bytes.of_str(json))?
+        let from_default = build_peers(PeerFlags {})?
+        assert from_default.len() == 1 && from_default[0].name == "one"
+        std.sim.EnvCtrl.set("THORN_PEERS", " two, , one , ")
+        let from_env = build_peers(PeerFlags {})?
+        assert from_env.len() == 2 && from_env[0].name == "two" && from_env[1].name == "one"
+        let from_cli = build_peers(scan_arguments("build", ["--peer", "one", "--peer", "two", "hello"]).peers)?
+        assert from_cli.len() == 2 && from_cli[0].name == "one" && from_cli[1].name == "two"
+        std.sim.EnvCtrl.set("THORN_PEERS", "unknown")
+        assert selection_error(PeerFlags {}).contains("unknown peer unknown")
+        assert build_peers(PeerFlags { names: ["two"] })?[0].name == "two"
+        assert selection_error(PeerFlags { names: ["unknown"] }).contains("unknown peer unknown")
+        std.sim.EnvCtrl.set("THORN_PEERS", "")
+        assert build_peers(PeerFlags {})?.len() == 0
+        std.sim.EnvCtrl.set("THORN_PEERS_CONFIG", "/missing.json")
+        assert selection_error(PeerFlags {}).contains("THORN_PEERS_CONFIG")
+        assert build_peers(PeerFlags { disabled: true })?.len() == 0
+        assert selection_error(PeerFlags { disabled: true, names: ["one"] }).contains("conflicts")
+        assert selection_error(PeerFlags { disabled: true, prefer: true }).contains("conflicts")
+    }
+}
+
+test "peer selection checks the configured default aliases" {
+    provide { std.sim.SimEnvStore, std.sim.SimSysEnv, std.sim.SimDisk, std.sys.SimFs } {
+        std.sim.EnvCtrl.set("THORN_PEERS_CONFIG", "/peers.json")
+        let json = std.bytes.of_str("{\"version\":1,\"default\":[\"missing\"],\"peers\":[]}")
+        std.sys.Fs.write("/peers.json", json)?
+        assert selection_error(PeerFlags {}).contains("unknown peer missing")
+    }
+}
+
+test "run scans peer values before its package and keeps child flags" {
+    let run = scan_arguments("run", ["--peer", "mybox", "--prefer-peer", "hello", "--json", "--peer", "child"])
+    assert run.direct && run.peers.prefer && run.peers.names.len() == 1 && run.peers.names[0] == "mybox"
+    assert run.args.len() == 1 && run.args[0] == "hello"
+    assert run.command.len() == 3 && run.command[0] == "--json" && run.command[2] == "child"
+    assert !run.json
+    let command = scan_arguments("run", ["--peer", "mybox", "hello", "--", "tool", "--no-peers"])
+    assert !command.direct && !command.peers.disabled && command.command[0] == "tool" && command.command[1] == "--no-peers"
+}
+
+test "JSON errors are requested only by Thorn flags, even when a peer value is missing" {
+    let run = scan_arguments("run", ["--peer", "mybox", "--json", "hello"])
+    assert run.json && run.args.len() == 1 && run.args[0] == "hello"
+    let bad = scan_arguments("build", ["--peer", "--json"])
+    assert bad.json && bad.error != "" && bad.peers.names.len() == 0
+    let pack = scan_arguments("pack", ["--peer", "mybox", "./cache", "hello", "--json"])
+    assert pack.json && pack.args.len() == 2 && pack.args[0] == "./cache"
+}
+
+test "serve parses capacity and policy flags" {
+    let opts = serve_options(["--cache-only", "--max-jobs", "4", "--allow-network"])?
+    assert opts.max_jobs == 4 && opts.cache_only && opts.allow_network
+    let bad = try { let _ = serve_options(["--max-jobs"])?; false } catch { err => err.kind is .Usage }
+    assert bad
+}

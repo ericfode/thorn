@@ -3,6 +3,11 @@
 # the production global cache. A test that exits 77 was skipped.
 set -uo pipefail
 cd "$(dirname "$0")/.."
+mkdir -p .cache || exit 1
+test_config=$(mktemp -d "$PWD/.cache/test-config.XXXXXXXX") || exit 1
+trap 'rm -rf "$test_config"' EXIT
+# Keep the developer's default peer configuration out of the suite.
+export XDG_CONFIG_HOME=$test_config
 if [[ $(uname -s) == Darwin ]]; then
   offline=(tests/macos.sh tests/profile.sh tests/deps.sh tests/stage-install.sh tests/audit-libs.sh)
   network=(tests/macos-tools.sh)
@@ -13,7 +18,7 @@ else
     "node --test tests/global-cache.mjs tests/demand.mjs tests/builder-e2e.mjs tests/builder-vm.mjs")
   network=(./smoke.sh tests/portable.sh tests/embed-example.sh tests/bun.sh tests/go.sh tests/acceptance.sh tests/global-cache.sh)
 fi
-tests=("${offline[@]}")
+tests=("${offline[@]}" tests/peers.sh)
 [[ ${1:-} == --network ]] && tests+=("${network[@]}")
 failed=0
 for test in "${tests[@]}"; do

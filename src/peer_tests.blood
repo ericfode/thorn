@@ -1,0 +1,324 @@
+namespace thorn;
+
+priv fn test_peer_builder(platform: str) -> PeerBuilder fails { Problem } {
+    PeerBuilder {
+        platform: platform.clone(), policy: policy_for(platform)?,
+        shell: std.text.repeat("a", 64), toolchain: "",
+    }
+}
+
+priv fn test_peer_action(builder: str, output: str) -> Action {
+    Action {
+        name: "peer-fixture", platform: output.clone(), runsOn: builder.clone(),
+        outputs: ["out"], source: Source {}, script: "", argv: [Arg { text: "/command" }],
+        tools: [], env: [], files: [],
+    }
+}
+
+priv fn test_ssh_peer(name: str) -> Peer {
+    Peer {
+        name: name.clone(), platform: "linux-amd64",
+        endpoint: .Ssh { destination: "thorn@builder.example" },
+    }
+}
+
+priv fn test_peer_prefix(magic: str, json_len: u32, blob_len: u64) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.with_capacity(16)
+    bytes.push_str(magic)
+    bytes.push_u32_be(json_len)
+    bytes.push_u64_be(blob_len)
+    bytes
+}
+
+test "THP1 header and envelope round trip" {
+    let body = Hello { protocol: 1, version: "fixture" }
+    let json = peer_json(17, "hello", std.json.encode(body))?
+    let header = peer_header(json.len, 0)?
+    assert header.len() == 16
+    let prefix = header.view_of()
+    assert prefix[0..4] == b"THP1"
+    let lengths = parse_peer_header(prefix)?
+    assert lengths.json_len == json.len
+    assert lengths.blob_len == 0
+    let encoded = std.bytes.of_str(json)
+    let envelope = parse_envelope(encoded.view_of(), lengths.blob_len)?
+    assert envelope.rid == 17
+    assert envelope.kind == "hello"
+    let decoded = peer_body<Hello>(envelope)?
+    assert decoded.protocol == 1
+    assert decoded.version == "fixture"
+
+    let max_header = peer_header(1048576, 4294967296)?
+    assert max_header.view_of() == b"THP1\x00\x10\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00"
+    let max = parse_peer_header(max_header.view_of())?
+    assert max.json_len == 1048576
+    assert max.blob_len == 4294967296
+}
+
+test "THP1 header rejects bad magic, short headers and out-of-range lengths" {
+    let wrong_magic = test_peer_prefix("THP2", 32, 0)
+    let empty_json = test_peer_prefix("THP1", 0, 0)
+    let oversize_json = test_peer_prefix("THP1", 1048577, 0)
+    let oversize_blob = test_peer_prefix("THP1", 32, 4294967297)
+    let short = std.bytes.of_str("THP1")
+    let short_error = try { let _ = parse_peer_header(short.view_of())?; Fault.Other } catch { err => err.kind }
+    assert short_error is .Integrity
+    let headers: Vec<std.bytes.Bytes> = [wrong_magic, empty_json, oversize_json, oversize_blob]
+    for bytes in headers {
+        let kind = try { let _ = parse_peer_header(bytes.view_of())?; Fault.Other } catch { err => err.kind }
+        assert kind is .Integrity
+    }
+    let json_error = try { let _ = peer_header(1048577, 0)?; Fault.Other } catch { err => err.kind }
+    let blob_error = try { let _ = peer_header(32, 4294967297)?; Fault.Other } catch { err => err.kind }
+    assert json_error is .Integrity
+    assert blob_error is .Integrity
+}
+
+test "THP1 envelope rejects malformed, duplicate and excessively nested JSON" {
+    let open = std.text.repeat("[", 34)
+    let close = std.text.repeat("]", 34)
+    let documents: Vec<str> = [
+        "{\"rid\":1,\"type\":\"hello\",\"body\":",
+        "{\"rid\":1,\"type\":\"hello\",\"body\":[]} ",
+        "{\"rid\":1,\"type\":\"hello\",\"body\":{\"protocol\":1,\"protoc\\u006fl\":2}}",
+        "{\"rid\":1,\"type\":\"hello\",\"body\":{\"version\":\"\\uD800\"}}",
+        "{\"rid\":1,\"type\":\"hello\",\"body\":{\"deep\":${open}0${close}}}",
+    ]
+    for document in documents {
+        let encoded = std.bytes.of_str(document)
+        let kind = try { let _ = parse_envelope(encoded.view_of(), 0)?; Fault.Other } catch { err => err.kind }
+        assert kind is .Integrity
+    }
+}
+
+test "THP1 envelope checks payload type and typed message bodies" {
+    let hello = std.bytes.of_str(peer_json(1, "hello", "{\"protocol\":\"one\",\"version\":\"fixture\"}")?)
+    let request = parse_envelope(hello.view_of(), 0)?
+    let typed = try { let _ = peer_body<Hello>(request)?; Fault.Other } catch { err => err.kind }
+    assert typed is .Integrity
+    let unexpected = try { let _ = parse_envelope(hello.view_of(), 1)?; Fault.Other } catch { err => err.kind }
+    assert unexpected is .Integrity
+    let payload = PutSource { kind: "tree", digest: std.text.repeat("a", 64), blob: std.text.repeat("b", 64) }
+    let source = std.bytes.of_str(peer_json(2, "put_source", std.json.encode(payload))?)
+    assert parse_envelope(source.view_of(), 1)?.kind == "put_source"
+    let missing = try { let _ = parse_envelope(source.view_of(), 0)?; Fault.Other } catch { err => err.kind }
+    assert missing is .Integrity
+}
+
+test "peer identity depends on builder fingerprint and never on its configured location" {
+    let builder = test_peer_builder("linux-amd64")?
+    let east = test_ssh_peer("east")
+    east.pin = .Some { value: builder.clone() }
+    let west = Peer {
+        name: "west", platform: "linux-amd64",
+        endpoint: .Ssh { destination: "thorn@west.example" },
+        pin: .Some { value: builder.clone() },
+    }
+    validate_peers([east.clone(), west.clone()])?
+
+    let action = test_peer_action("linux-amd64", "linux-arm64")
+    let first = make_identity(action, [], "", east.pin ?? fail problem("missing east pin"))?
+    let second = make_identity(action, [], "", west.pin ?? fail problem("missing west pin"))?
+    let id = identity_id(first)
+    assert id == identity_id(second)
+    assert store_id(id)
+    assert first.policy == "thorn:linux-v5"
+    assert first.shell == ""
+    assert first.toolchain == ""
+    validate_identity(id, first)?
+    validate_identity(id, second)?
+    assert matches_builder(first, builder)
+
+    let changed = builder.clone()
+    changed.shell = std.text.repeat("b", 64)
+    assert matches_builder(first, changed)
+    action.argv = []
+    action.script = "echo fixture"
+    let script = make_identity(action, [], "", builder)?
+    assert script.shell == builder.shell
+    assert matches_builder(script, builder)
+    assert !matches_builder(script, changed)
+    assert identity_id(script) != identity_id(make_identity(action, [], "", changed)?)
+}
+
+test "peer builder and identity validation reject platform and policy disagreements" {
+    let linux = test_peer_builder("linux-amd64")?
+    let darwin = test_peer_builder("darwin-arm64")?
+    let windows = test_peer_builder("windows-amd64")?
+    assert linux.policy == "thorn:linux-v5"
+    assert darwin.policy == "thorn:darwin-v5"
+    assert windows.policy == "thorn:windows-v5"
+    assert valid_builder(linux)
+    assert valid_builder(darwin)
+    assert valid_builder(windows)
+    let unsupported = try { let _ = policy_for("linux-arm64")?; Fault.Other } catch { err => err.kind }
+    assert unsupported is .Usage
+
+    let bad_policy = linux.clone()
+    bad_policy.policy = darwin.policy.clone()
+    assert !valid_builder(bad_policy)
+    let bad_shell = linux.clone()
+    bad_shell.shell = "invalid"
+    assert !valid_builder(bad_shell)
+    let clt = std.text.repeat("b", 64)
+    darwin.toolchain = "clt:$clt sdk:MacOSX15.0.sdk:$clt"
+    assert valid_builder(darwin)
+    bad_shell.shell = linux.shell.clone()
+    bad_shell.toolchain = darwin.toolchain.clone()
+    assert !valid_builder(bad_shell)
+
+    let action = test_peer_action("linux-amd64", "linux-amd64")
+    let identity = make_identity(action, [], "", linux)?
+    validate_identity(identity_id(identity), identity)?
+    assert !matches_builder(identity, darwin)
+    assert !matches_builder(identity, bad_policy)
+    let incompatible = [darwin.clone(), bad_policy]
+    for builder in incompatible {
+        let rejected = try { let _ = make_identity(action, [], "", builder)?; false } catch { _ => true }
+        assert rejected
+    }
+    let wrong_id = "${std.text.repeat("f", 64)}-peer-fixture"
+    let id_error = try { validate_identity(wrong_id, identity)?; Fault.Other } catch { err => err.kind }
+    assert id_error is .Integrity
+    identity.policy = darwin.policy.clone()
+    let policy_error = try { validate_identity(identity_id(identity), identity)?; Fault.Other } catch { err => err.kind }
+    assert policy_error is .Integrity
+}
+
+test "peer validation checks aliases, executor platforms, pins and capacity" {
+    let peer = test_ssh_peer("linux-box")
+    validate_peers([peer.clone()])?
+    check_peer_jobs(1)?
+    check_peer_jobs(16)?
+    for jobs in [0u64, 17u64] {
+        let kind = try { check_peer_jobs(jobs)?; Fault.Other } catch { err => err.kind }
+        assert kind is .Usage
+    }
+    let duplicate = try { validate_peers([peer.clone(), peer.clone()])?; Fault.Other } catch { err => err.kind }
+    assert duplicate is .Usage
+    let invalid_name = try { validate_peers([test_ssh_peer("bad/name")])?; Fault.Other } catch { err => err.kind }
+    assert invalid_name is .Usage
+    peer.platform = "linux-arm64"
+    let platform = try { validate_peers([peer.clone()])?; Fault.Other } catch { err => err.kind }
+    assert platform is .Usage
+    peer.platform = "linux-amd64"
+    peer.pin = .Some { value: test_peer_builder("darwin-arm64")? }
+    let pin = try { validate_peers([peer.clone()])?; Fault.Other } catch { err => err.kind }
+    assert pin is .Usage
+    peer.pin = .Some { value: test_peer_builder("linux-amd64")? }
+    validate_peers([peer])?
+}
+
+test "peer process environment accepts distinct keys and rejects duplicates" {
+    let program = if windows_host() { "C:/thorn/thorn.exe" } else { "/thorn/thorn" }
+    let peer = Peer {
+        name: "local-builder", platform: "linux-amd64",
+        endpoint: .Process { program: program.clone(), args: ["serve"], env: ["PATH=/tool/bin", "THORN_HOME=/peer"] },
+    }
+    validate_peers([peer.clone()])?
+    peer.endpoint = .Process { program: program.clone(), args: ["serve"], env: ["PATH=/tool/bin", "PATH=/other/bin"] }
+    let duplicate = try { validate_peers([peer])?; Fault.Other } catch { err => err.kind }
+    assert duplicate is .Usage
+}
+
+test "peer SSH command pins host checking and excludes forwarding and ambient credentials" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/fixture")
+        std.sys.Env.Test.set("PATH", "/usr/bin")
+        std.sys.Env.Test.set("SSH_AUTH_SOCK", "/private/agent")
+        std.sys.Env.Test.set("GITHUB_TOKEN", "fixture")
+        let peer = test_ssh_peer("linux-box")
+        let options: Vec<str> = [
+            "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+            "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
+        ]
+        let expected = options.clone()
+        for arg in ["thorn@builder.example", "thorn", "serve"] { expected.push(arg.clone()) }
+        let default_cmd = peer_command(peer)
+        assert default_cmd.program == "ssh"
+        assert default_cmd.args == expected
+        assert (default_cmd.env ?? []) == ["HOME=/home/fixture", "PATH=/usr/bin"]
+
+        let hosts = if windows_host() { "C:/thorn/known_hosts" } else { "/thorn/known_hosts" }
+        peer.endpoint = .Ssh {
+            destination: "builder-alias", known_hosts: hosts.clone(),
+            command: ["/opt/thorn/bin/thorn", "serve", "--cache-only"],
+        }
+        validate_peers([peer.clone()])?
+        let custom_args: Vec<str> = ["-o", "UserKnownHostsFile=$hosts", "builder-alias", "/opt/thorn/bin/thorn", "serve", "--cache-only"]
+        for arg in custom_args {
+            options.push(arg.clone())
+        }
+        let custom = peer_command(peer)
+        assert custom.args == options
+    }
+}
+
+test "peer store IDs are canonical and runtime format follows the builder OS" {
+    let hash = std.text.repeat("a", 64)
+    assert store_id("$hash-package_a1")
+    assert !store_id(hash)
+    assert !store_id("${hash}_package")
+    assert !store_id("$hash-")
+    assert !store_id("$hash-../package")
+    assert !store_id("${std.text.repeat("A", 64)}-package")
+    assert !store_id("${std.text.repeat("a", 63)}é-package")
+    assert linux_format("linux-amd64")
+    assert linux_format("linux-arm64")
+    assert !linux_format("darwin-arm64")
+    assert !linux_format("windows-amd64")
+}
+
+test "peer Linux runtime closure is scanned and non-Linux closure remains conservative" {
+    let a = "${std.text.repeat("a", 64)}-first"
+    let b = "${std.text.repeat("b", 64)}-second"
+    let extra = "${std.text.repeat("c", 64)}-undeclared"
+    let deps: Vec<Dependency> = [
+        Dependency { id: b.clone(), slot: "out" }, Dependency { id: a.clone(), slot: "out" },
+    ]
+    let declared: Vec<str> = [b.clone(), a.clone()]
+    let sorted: Vec<str> = [a.clone(), b.clone()]
+    let subset: Vec<str> = [b.clone()]
+    let linux = make_identity(test_peer_action("linux-amd64", "linux-arm64"), deps, "", test_peer_builder("linux-amd64")?)?
+    assert runtime_edges(linux, subset)? == subset
+    assert runtime_edges(linux, declared)? == sorted
+    let unexpected = try { let _ = runtime_edges(linux, [extra.clone()])?; Fault.Other } catch { err => err.kind }
+    assert unexpected is .Integrity
+    let darwin = make_identity(test_peer_action("darwin-arm64", "darwin-arm64"), deps, "", test_peer_builder("darwin-arm64")?)?
+    assert runtime_edges(darwin, [])? == declared
+
+    let item = Record {
+        id: identity_id(linux), identity: linux.clone(), runtime: declared.clone(),
+        blob: std.text.repeat("d", 64), digest: std.text.repeat("e", 64),
+    }
+    check_runtime(item, sorted)?
+    let omitted = try { check_runtime(item, subset)?; Fault.Other } catch { err => err.kind }
+    let added = try { check_runtime(item, [a, b, extra])?; Fault.Other } catch { err => err.kind }
+    assert omitted is .Integrity
+    assert added is .Integrity
+}
+
+test "peer foreign builder or output requires canonical-only storage and refuses activation" {
+    provide { std.sys.Env.Test } {
+        let host = host_platform()?
+        let other = if host == "linux-amd64" { "darwin-arm64" } else { "linux-amd64" }
+        let native = test_peer_action(host, host)
+        let native_identity = make_identity(native, [], "", test_peer_builder(host)?)?
+        assert !canonical_only(native_identity)?
+        check_activation(native, host)?
+
+        let foreign_target = test_peer_action(host, other)
+        let target_identity = make_identity(foreign_target, [], "", test_peer_builder(host)?)?
+        assert canonical_only(target_identity)?
+        let output_refusal = try { check_activation(foreign_target, host)?; Fault.Other } catch { err => err.kind }
+        assert output_refusal is .Usage
+
+        let foreign_builder = test_peer_action(other, host)
+        let builder_identity = make_identity(foreign_builder, [], "", test_peer_builder(other)?)?
+        assert canonical_only(builder_identity)?
+        let refusal = try { check_activation(foreign_builder, host)?; problem("") } catch { err => err }
+        assert refusal.kind is .Usage
+        assert refusal.message.contains("canonical-only")
+        assert refusal.hint.contains("thorn pack")
+    }
+}
