@@ -60,7 +60,7 @@ priv fn move_scratch(from: str, to: str) needs { Machine } fails { Problem } {
 }
 
 priv fn names(path: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
-    let files = try { std.sys.Fs.list(path)? } catch { _ => fail problem("cannot list $path") }
+    let files = try { std.sys.Fs.list(path)? } catch { _ => fail fault(.Io, "cannot list $path", "") }
     let out: Vec<str> = []
     for e in files { out.push(e.name.clone()) }
     out.sort_by_key(|s: str| -> str { s.clone() })
@@ -82,7 +82,7 @@ priv fn clean(path: str) needs { Machine } {
 }
 
 // Rename out of place first so a crash never leaves a partial entry under its
-// real name. The run directory is removed later or swept by the next writer.
+// real name. The run directory is removed later or swept by destructive GC.
 priv fn discard(cfg: Config, path: str) needs { Machine } fails { Problem } {
     let trash = "${cfg.tmp}/trash-${casket.Native.random()}"
     move_scratch(path, trash)?
@@ -108,7 +108,7 @@ priv fn copy(src: str, dst: str) needs { Machine } fails { Problem } { ok(Sys.co
 priv fn seal(path: str) needs { Machine } fails { Problem } { ok(Sys.seal(c(path)?))? }
 priv fn link_to(src: str, dst: str) needs { Machine } fails { Problem } { ok(Sys.link(c(src)?, c(dst)?))? }
 priv fn file_hash(path: str) -> str needs { Machine } fails { Problem } {
-    Sys.sha(c(path)?) ?? fail problem(Sys.error() ?? "hash failed")
+    Sys.sha(c(path)?) ?? fail fault(.Io, Sys.error() ?? "hash failed", "")
 }
 
 // Plain keeps archive paths, Strip drops the single top-level directory, Under
@@ -142,7 +142,7 @@ priv fn temp(home: str) -> str needs { Machine } fails { Problem } {
     path
 }
 
-// Only a process holding the exclusive store lock may call this: every run
+// Only a process holding the exclusive home lock may call this: every run
 // directory left behind belongs to a process that has exited.
 priv fn sweep(home: str) needs { Machine } fails { Problem } {
     for name in names("$home/tmp")? {
@@ -150,7 +150,8 @@ priv fn sweep(home: str) needs { Machine } fails { Problem } {
         // RPC payloads transfer outside the shared store barrier. A lease
         // distinguishes a disconnected process from a live upload.
         let path = "$home/tmp/$name"
-        if name.starts_with("rpc-") && dir(path)? && exists("$path/lease")? {
+        if name.starts_with("rpc-") && dir(path)? {
+            if !exists("$path/lease")? { clean(path); continue }
             let fd = Sys.lock(c("$path/lease")?, 2)
             if fd >= 0 {
                 casket.close_fd(fd)
@@ -160,16 +161,47 @@ priv fn sweep(home: str) needs { Machine } fails { Problem } {
     }
 }
 
-priv fn runtime(home: str, tmp: str) -> str needs { Machine } fails { Problem } {
-    let path = "$home/runtime/${Sys.assets() ?? ""}"
-    if !dir(path)? {
-        mkdir("$home/runtime")?
-        unpack_runtime("$tmp/runtime")?
-        seal("$tmp/runtime")?
-        // Readers share the store lock, so another one may publish it first.
-        try { publish("$tmp/runtime", path)? } catch { Problem { message, .. } => if !dir(path)? { fail problem(message) } }
+// Verify once per session. The receipt lives outside the tree so the shell
+// fingerprint, registry layout and existing v5 identities stay unchanged.
+priv fn valid_runtime(path: str, receipt: str) -> bool needs { Machine } fails { Problem } {
+    dir(path)? && exists(receipt)? && read(receipt)? == digest(path)?
+}
+
+priv fn init_runtime(cfg: Config) needs { Machine } fails { Problem } {
+    let path = cfg.root
+    let lock = "${cfg.home}/locks/runtime-${leaf(path)}"
+    let receipt = "$lock.sha256"
+    if dir(path)? {
+        let reader = store_lock(lock, true)?
+        defer { casket.close_fd(reader) }
+        if valid_runtime(path, receipt)? { return }
     }
-    path
+    let fd = step_lock(lock)?
+    defer { casket.close_fd(fd) }
+    if valid_runtime(path, receipt)? { return }
+    let stage = "${cfg.tmp}/runtime"
+    mkdir(parent(path))?
+    unpack_runtime(stage)?
+    seal(stage)?
+    let expected = digest(stage)?
+    // A pre-receipt installation can be adopted only after comparing it
+    // with the embedded assets. Never accept an unverified race winner.
+    if !dir(path)? || digest(path)? != expected {
+        // A sealed directory cannot be exchanged across parents on Darwin.
+        // Quarantine only a confirmed mismatch, then install the verified tree
+        // while still holding the exclusive per-runtime lock.
+        if exists(path)? { discard(cfg, path)? }
+        publish(stage, path)?
+        if digest(path)? != expected { fail fault(.Integrity, "runtime verification failed: $path", "") }
+    }
+    write(receipt, expected)?
+}
+
+priv fn ensure_runtime(cfg: Config) needs { Machine } fails { Problem } {
+    let marker = "${cfg.tmp}/runtime-checked"
+    if exists(marker)? { return }
+    init_runtime(cfg)?
+    write_scratch(marker, "")?
 }
 
 priv fn object() -> std.json.Value { std.json.object().finish() }
@@ -259,7 +291,7 @@ priv fn updating(cfg: Config, address: str) -> bool needs { std.sys.Fs } fails {
 }
 
 priv fn read(path: str) -> str needs { std.sys.Fs } fails { Problem } {
-    try { std.sys.Fs.read_text(path)? } catch { _ => fail problem("cannot read $path") }
+    try { std.sys.Fs.read_text(path)? } catch { _ => fail fault(.Io, "cannot read $path", "") }
 }
 
 priv fn write(path: str, text: str) needs { std.sys.Fs } fails { Problem } {

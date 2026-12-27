@@ -12,7 +12,10 @@ priv fn github_cli(cfg: Config, args: Vec<str>) -> str needs { Machine } fails {
 
 /// Only the pinned, standalone recipe is needed; do not clone a private source tree.
 priv fn private_recipe(cfg: Config, repo: str, commit: str, dest: str) needs { Machine } fails { Problem } {
-    let cache = "${cfg.home}/git/${sha("github:$repo@$commit")}.js"
+    let key = sha("github:$repo@$commit")
+    let fd = step_lock("${cfg.home}/locks/recipe-$key")?
+    defer { casket.close_fd(fd) }
+    let cache = "${cfg.home}/git/$key.js"
     if !exists(cache)? {
         if cfg.options.offline { fail fault(.Offline, "offline: missing $repo@$commit", "unset THORN_OFFLINE to allow downloads") }
         notify(.Fetch, "$repo/thorn.js")

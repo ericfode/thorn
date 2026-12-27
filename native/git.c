@@ -120,6 +120,12 @@ const char *thorn_commit_time(const char *dir, const char *rev) {
     git_libgit2_shutdown();
     return ok ? result : NULL;
 }
+#ifndef _WIN32
+// libgit2's OpenSSL context is shared across repositories and Thorn homes.
+// Keep a TLS configuration fixed through disconnect, including error paths.
+// Local reads and exports do not touch that context.
+static pthread_mutex_t git_tls = PTHREAD_MUTEX_INITIALIZER;
+#endif
 const char *thorn_git(const char *url, const char *ref, const char *objects, const char *dest,
                       const char *sub, const char *ca, int offline) {
     git_libgit2_init();
@@ -129,6 +135,9 @@ const char *thorn_git(const char *url, const char *ref, const char *objects, con
     git_tree *tree = NULL;
     git_tree_entry *entry = NULL;
     int ok = 0;
+#ifndef _WIN32
+    int tls_locked = 0;
+#endif
     char chosen[1024], tag[1024], branch[1024];
     if (strlen(ref) > 950) {
         fail("ref too long");
@@ -178,6 +187,11 @@ const char *thorn_git(const char *url, const char *ref, const char *objects, con
             // Windows libgit2 uses the native TLS backend and OS certificate store.
             (void)ca;
 #else
+            if (pthread_mutex_lock(&git_tls)) {
+                fail("locking git TLS configuration");
+                goto done;
+            }
+            tls_locked = 1;
             if (git_libgit2_opts(GIT_OPT_SET_SSL_CERT_LOCATIONS, ca, NULL)) {
                 giterr(ca);
                 goto done;
@@ -253,6 +267,10 @@ done:
     git_object_free(commit);
     git_object_free(obj);
     git_remote_free(remote);
+#ifndef _WIN32
+    if (tls_locked)
+        pthread_mutex_unlock(&git_tls);
+#endif
     git_repository_free(repo);
     git_libgit2_shutdown();
     return ok ? result : NULL;

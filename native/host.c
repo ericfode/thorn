@@ -30,6 +30,7 @@ typedef unsigned int mode_t;
 #else
 #include <nss.h>
 #endif
+#include <pthread.h>
 #include <signal.h>
 #include <unistd.h>
 #endif
@@ -104,7 +105,8 @@ unsigned int arc4random(void) {
     return v;
 }
 #endif
-// Flags: 1 takes a shared lock, 2 returns -2 instead of waiting for a holder.
+// Flags: 1 shared, 2 nonblocking, 4 retain a CLI launch lease across exec.
+// Library descriptors are always private, including live-output leases.
 int thorn_lock(const char *path, int flags) {
 #ifdef _WIN32
     wchar_t *w = win_wide_path(path);
@@ -133,7 +135,12 @@ int thorn_lock(const char *path, int flags) {
     }
     return fd;
 #else
-    int fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    int mode = O_CREAT | O_RDWR | O_CLOEXEC;
+#ifdef THORN_CLI
+    if (flags & 4)
+        mode &= ~O_CLOEXEC;
+#endif
+    int fd = open(path, mode, 0600);
     if (fd < 0)
         return fail("%s: %s", path, strerror(errno));
     int op = (flags & 1 ? LOCK_SH : LOCK_EX) | (flags & 2 ? LOCK_NB : 0);
@@ -304,7 +311,11 @@ int thorn_sync(const char *path) {
         return fail("%s: %s", path, strerror(errno));
     int rc = 0;
     FTSENT *p;
-    while (!rc && (p = fts_read(tree))) {
+    while (!rc && (errno = 0, p = fts_read(tree))) {
+        if (p->fts_info == FTS_DNR || p->fts_info == FTS_ERR || p->fts_info == FTS_NS) {
+            rc = fail("sync %s: %s", p->fts_path, strerror(p->fts_errno));
+            break;
+        }
         if (p->fts_info != FTS_F && p->fts_info != FTS_D)
             continue;
         int fd = open(p->fts_path, O_RDONLY | O_CLOEXEC);
@@ -313,7 +324,10 @@ int thorn_sync(const char *path) {
         if (fd >= 0)
             close(fd);
     }
-    fts_close(tree);
+    if (!rc && errno)
+        rc = fail("sync %s: %s", path, strerror(errno));
+    if (fts_close(tree) && !rc)
+        rc = fail("closing %s: %s", path, strerror(errno));
     return rc;
 #endif
 #endif
@@ -593,12 +607,37 @@ static int transient(CURLcode status, long code) {
            status == CURLE_HTTP2_STREAM ||
            (status == CURLE_HTTP_RETURNED_ERROR && (code >= 500 || code == 429));
 }
+// curl_easy_init's implicit global initialization can race another thread.
+// Keep initialization lazy so a cache hit never needs the networking stack.
+#ifdef _WIN32
+static INIT_ONCE curl_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK init_curl(PINIT_ONCE once, PVOID arg, PVOID *ctx) {
+    (void)once;
+    (void)arg;
+    (void)ctx;
+    return curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK;
+}
+#else
+static pthread_once_t curl_once = PTHREAD_ONCE_INIT;
+static CURLcode curl_init_status;
+static void init_curl(void) { curl_init_status = curl_global_init(CURL_GLOBAL_DEFAULT); }
+#endif
+
 // Trust either a CA file or an in-memory bundle.
 static int get(const char *url, const char *dst, const char *ca, struct curl_blob *bundle, const char *agent,
                uint64_t limit, long timeout, int follow, int attempts) {
+#ifdef _WIN32
+    if (!InitOnceExecuteOnce(&curl_once, init_curl, NULL, NULL))
+#else
+    if (pthread_once(&curl_once, init_curl) || curl_init_status != CURLE_OK)
+#endif
+        return fail("initializing libcurl");
     CURL *c = curl_easy_init();
     if (!c)
         return fail("initializing HTTPS");
+    // Never install signal handlers in an embedding host. The pinned curl
+    // uses SO_NOSIGPIPE on Darwin and MSG_NOSIGNAL on Linux.
+    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(c, CURLOPT_URL, url);
     if (bundle)
         curl_easy_setopt(c, CURLOPT_CAINFO_BLOB, bundle);
@@ -846,60 +885,10 @@ int thorn_shim_owned(const char *path, const char *target) {
     return owned;
 }
 
-// On Windows, Casket's helper starts already inside the LPAC AppContainer and
-// duplicates the caller's STD_OUTPUT_HANDLE and STD_ERROR_HANDLE. Redirect
-// those handles to build.log around the serial casket.run call and restore them.
-static HANDLE win_saved_out, win_saved_err, win_log_handle;
-static int win_capturing;
-
-int thorn_capture_begin(const char *path) {
-    if (win_capturing)
-        return fail("build log capture already active");
-    fflush(NULL);
-    wchar_t *w = win_wide_path(path);
-    if (!w)
-        return fail("invalid capture path: %s", path);
-    HANDLE h = CreateFileW(w, FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    free(w);
-    if (h == INVALID_HANDLE_VALUE)
-        return fail("%s: Win32 %lu", path, (unsigned long)GetLastError());
-    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
-    HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
-    if (!SetStdHandle(STD_OUTPUT_HANDLE, h)) {
-        DWORD e = GetLastError();
-        CloseHandle(h);
-        return fail("capturing build log: Win32 %lu", (unsigned long)e);
-    }
-    if (!SetStdHandle(STD_ERROR_HANDLE, h)) {
-        DWORD e = GetLastError();
-        SetStdHandle(STD_OUTPUT_HANDLE, out);
-        CloseHandle(h);
-        return fail("capturing build log: Win32 %lu", (unsigned long)e);
-    }
-    win_saved_out = out;
-    win_saved_err = err;
-    win_log_handle = h;
-    win_capturing = 1;
-    return 0;
-}
-
-void thorn_capture_end(void) {
-    if (!win_capturing)
-        return;
-    fflush(NULL);
-    SetStdHandle(STD_OUTPUT_HANDLE, win_saved_out);
-    SetStdHandle(STD_ERROR_HANDLE, win_saved_err);
-    CloseHandle(win_log_handle);
-    win_log_handle = NULL;
-    win_capturing = 0;
-}
 #endif
 
-// Casket starts a fresh helper process with a private work tree. On POSIX only
-// the helper's file descriptors change; on Windows the helper inherits the log
-// handles set by thorn_capture_begin because it is already inside the LPAC.
+// Only a fresh helper redirects its descriptors. Windows workers start with
+// child-specific log handles, without modifying the host's standard handles.
 int thorn_capture(const char *base) {
 #ifdef _WIN32
     (void)base;

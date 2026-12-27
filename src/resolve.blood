@@ -15,15 +15,45 @@ priv struct Resolution {
     root: u64
 }
 
+// The bytes and the absence of a lockfile are both inputs to resolution.
+// Keep the project lock short: a slow resolution must not exclude readers.
+priv struct ProjectLock { path: str, present: bool, body: str }
+
+priv fn capture_project_lock(home: str, project: str) -> ProjectLock needs { Machine } fails { Problem } {
+    let path = "$project/thorn.lock"
+    let fd = store_lock("$home/locks/project-${sha(path)}", true)?
+    defer { casket.close_fd(fd) }
+    let present = exists(path)?
+    ProjectLock { path: path.clone(), present, body: if present { read(path)? } else { "" } }
+}
+
+priv fn publish_project_lock(r: Resolution, body: str) needs { Machine } fails { Problem } {
+    let fd = step_lock("${r.cfg.home}/locks/project-${sha(r.lock)}")?
+    defer { casket.close_fd(fd) }
+    let present = exists(r.lock)?
+    if present != r.cfg.locked || (present && read(r.lock)? != r.previous) {
+        fail fault(.Integrity, "${r.lock} changed during resolution", "retry with the current thorn.lock")
+    }
+    write(r.lock, body)?
+}
+
 priv fn resolve(config: Config, target: Target, require_lock: bool) -> Resolution needs { Machine } fails { Problem } {
+    let fd = registry_reader(config.home)?
+    defer { casket.close_fd(fd) }
+    resolve_locked(config, target, require_lock, .None)?
+}
+
+// Caller holds the registry read lock through recipe selection. A named
+// launch supplies the same snapshot it used to derive its cache key.
+priv fn resolve_locked(config: Config, target: Target, require_lock: bool, captured: Option<ProjectLock>) -> Resolution needs { Machine } fails { Problem } {
     let cfg = config.clone()
-    cfg.registry = registry_path(cfg)?
+    if cfg.registry == "" { cfg.registry = registry_path(cfg)? }
     cfg.transient = target.packages.len() > 0
     if target.platform != "" { cfg.platform = target.platform.clone() }
     let tmp = cfg.tmp
     let packages = target.packages
     let entry = target.recipe.clone()
-    let project = absolute(target.directory)?
+    let project = if captured is .Some { value } { parent(value.path) } else { absolute(target.directory)? }
     if cfg.transient {
         if entry != "" { fail problem("choose a recipe or a list of packages") }
         entry = "$tmp/request.js"
@@ -46,13 +76,19 @@ priv fn resolve(config: Config, target: Target, require_lock: bool) -> Resolutio
         entry = absolute(entry)?
         project = parent(entry)
     }
-    let lock = "$project/thorn.lock"
-    cfg.locked = exists(lock)?
+    // Install resolves a synthetic request in its private workspace. Avoid
+    // creating a permanent project lock for each random workspace name.
+    let snapshot = if project == tmp {
+        ProjectLock { path: "$project/thorn.lock", present: false, body: "" }
+    } else { captured ?? capture_project_lock(cfg.home, project)? }
+    let lock = snapshot.path
+    cfg.locked = snapshot.present
     if require_lock && !cfg.locked { fail fault(.Unlocked, "missing thorn.lock", "run thorn lock first") }
-    let previous = if cfg.locked { read(lock)? } else { "" }
+    let previous = snapshot.body
     write_scratch("$tmp/lock", std.json.encode(if cfg.locked { lock_data(lock, previous)? } else { object() }))?
     write_scratch("$tmp/next", "{}")?
     notify(.Resolve, if cfg.transient { std.text.join(packages," ") } else { leaf(entry) })
+    ensure_runtime(cfg)?
     let graph = Graph { keys: [], names: [], active: [], code: read("${cfg.root}/prelude.js")? }
     let root = load(mut graph, cfg, Module { file: entry.clone() })?
     let modules = graph.names
@@ -163,7 +199,7 @@ priv fn write_lock(engine: Engine, target: Target, pins: Pins, only: str) -> Loc
     let current = lock_body(json("${cfg.tmp}/next")?)
     let old = lock_body(json("${cfg.tmp}/lock")?)
     let body = std.json.encode(current)
-    write(r.lock, "${std.json.format_pretty(body) ?? body.clone()}\n")?
+    publish_project_lock(r, "${std.json.format_pretty(body) ?? body.clone()}\n")?
     let before = field(old, "packages")
     let after = field(current, "packages")
     let changes: Vec<Change> = []

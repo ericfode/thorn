@@ -1,16 +1,14 @@
 namespace thorn;
 pub extern service Sys {
     fn capture(base: std.ffi.CStr) -> i32 = "thorn_capture";
-    @target(os = "windows") fn capture_begin(path: std.ffi.CStr) -> i32 = "thorn_capture_begin";
-    @target(os = "windows") fn capture_end() = "thorn_capture_end";
     @target(os = "windows") fn shim(target: std.ffi.CStr, dst: std.ffi.CStr) -> i32 = "thorn_shim";
     @target(os = "windows") fn shim_owned(path: std.ffi.CStr, target: std.ffi.CStr) -> i32 = "thorn_shim_owned";
     fn tail(path: std.ffi.CStr) -> Option<str> = "thorn_log_tail";
     fn self_path() -> Option<str> = "thorn_self";
-    fn worker(step: u64, spool: std.ffi.CStr) -> i32 = "thorn_worker";
-    fn spool() -> Option<str> = "thorn_spool";
-    fn finished() -> i64 = "thorn_finished";
-    fn drain() = "thorn_drain";
+    fn host_cpus() -> u64 = "thorn_host_cpus";
+    fn worker(exe: std.ffi.CStr, work: std.ffi.CStr) -> i32 = "thorn_worker";
+    fn poll_worker(handle: i32) -> i32 = "thorn_poll_worker";
+    fn cancel_worker(handle: i32) = "thorn_cancel_worker";
     fn head(path: std.ffi.CStr) -> Option<str> = "thorn_head";
     fn commit_time(path: std.ffi.CStr, rev: std.ffi.CStr) -> Option<str> = "thorn_commit_time";
     fn git(url: std.ffi.CStr, rev: std.ffi.CStr, db: std.ffi.CStr, dest: std.ffi.CStr, sub: std.ffi.CStr, ca: std.ffi.CStr, offline: i32) -> Option<str> = "thorn_git";
@@ -27,6 +25,8 @@ pub extern service Sys {
     fn download(url: std.ffi.CStr, dst: std.ffi.CStr, ca: std.ffi.CStr, limit: u64, timeout: u64, follow: i32, attempts: i32) -> i32 = "thorn_download";
     fn unpack(path: std.ffi.CStr, dst: std.ffi.CStr, mode: i32, prefix: std.ffi.CStr) -> i32 = "thorn_unpack";
     fn unpack_runtime(dst: std.ffi.CStr) -> i32 = "thorn_unpack_runtime";
+    fn pack_source(path: std.ffi.CStr, dst: std.ffi.CStr) -> Option<str> = "thorn_pack_source";
+    fn digest_source(path: std.ffi.CStr) -> Option<str> = "thorn_digest_source";
     fn copy(src: std.ffi.CStr, dst: std.ffi.CStr) -> i32 = "thorn_copy";
     fn merge(src: std.ffi.CStr, dst: std.ffi.CStr) -> i32 = "thorn_merge";
     fn seal(path: std.ffi.CStr) -> i32 = "thorn_seal";
@@ -43,11 +43,11 @@ priv fn c(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { Problem } {
 }
 
 priv fn ok(rc: i32) needs { Sys } fails { Problem } {
-    if rc < 0 { fail problem(Sys.error() ?? "native operation failed") }
+    if rc < 0 { fail fault(.Io, Sys.error() ?? "native operation failed", "") }
 }
 
 priv fn digest(path: str) -> str needs { Machine } fails { Problem } {
-    Sys.pack(c(path)?, c"") ?? fail problem(Sys.error() ?? "tree digest failed")
+    Sys.pack(c(path)?, c"") ?? fail fault(.Io, Sys.error() ?? "tree digest failed", "")
 }
 
 // Strict unpack modes in native/archive.c accept only Thorn tar.zst snapshots.

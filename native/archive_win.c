@@ -206,7 +206,9 @@ static int win_walk_entry(const char *src, const char *dst, const char *rel, int
         free(w);
         return ok ? 0 : fail("remove %s: Win32 %lu", src, (unsigned long)e);
     }
-    if (op == PACK) {
+    if ((op == COPY || op == SOURCE) && !strcmp(rel, ".git"))
+        return 0;
+    if (op == PACK || op == SOURCE) {
         if (*rel) {
             struct archive_entry *e = archive_entry_new();
             archive_entry_set_pathname(e, rel);
@@ -277,8 +279,6 @@ static int win_walk_entry(const char *src, const char *dst, const char *rel, int
         }
         return 0;
     }
-    if (op == COPY && !strcmp(rel, ".git"))
-        return 0;
     char to[PATH_MAX];
     if (*rel) {
         if (snprintf(to, sizeof to, "%s/%s", dst, rel) >= (int)sizeof to)

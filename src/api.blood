@@ -18,7 +18,7 @@ pub fn fault(kind: Fault, message: str, hint: str) -> Problem { Problem { messag
 priv fn usage(message: str) -> Problem { fault(.Usage, message, "") }
 
 /// All paths and policies belong to the caller. The default is a serial
-/// library call: no forked workers or process-wide signal handlers.
+/// library call with the host retaining control of its signal policy.
 pub struct Options {
     home: str
     bin: str = ""
@@ -29,6 +29,8 @@ pub struct Options {
     offline: bool = false
     cache: bool = true
     cores: u64 = 1
+    /// Shared home capacity. Zero uses the available host CPUs.
+    local_jobs: u64 = 0
     cancel_on_signal: bool = false
     helper: str = ""
     peers: Vec<Peer> = []
@@ -55,7 +57,7 @@ pub struct Build {
     reused: u64
 }
 
-pub struct Environment { build: Build, directories: Vec<str> }
+pub struct Environment { build: Build, directories: Vec<str>, priv leases: Leases = Leases { fds: [] } }
 @derive(std.Json)
 pub struct LockResult { path: str, created: bool, changed: bool, versions: Vec<Change> }
 @derive(std.Json)
@@ -82,7 +84,7 @@ pub struct PackageInfo {
 
 /// Restore and Pack report each cache record; Restored, Reuse and Miss
 /// report how a step was satisfied. Miss and Warning explain themselves in
-/// message. Waiting means another process holds the store lock.
+/// message. Waiting reports the contended resource and step when applicable.
 @derive(std.Json, Copy)
 pub enum Phase { Resolve, Check, Fetch, Download, Build, Unpack, Compose, Reuse, Restored, Restore, Pack, Miss, Warning, Waiting, Transfer, PeerLog }
 @derive(std.Json)
@@ -97,6 +99,10 @@ pub struct Progress {
     peer: str = ""
     sent_bytes: u64 = 0
     received_bytes: u64 = 0
+    /// Waiting identifies e.g. "flight", "local-slot", "store" or "home".
+    @std.Json(omit_empty: true) wait_reason: str = ""
+    /// Step waits accumulate until execution or reuse begins.
+    waited_ms: u64 = 0
 }
 pub service Events { fn emit(update: Progress); }
 pub layer Silent: Events { fn emit(update: Progress) { () } }
@@ -156,28 +162,34 @@ pub fn open(options: Options) -> Engine needs { Machine } fails { Problem } {
     }
     mkdir(opts.home)?
     opts.home = absolute(opts.home)?
-    for d in ["store", "sources", "tmp", "git", "recipes", "locks", "peer-trees"] { mkdir("${opts.home}/$d")? }
+    for d in ["store", "sources", "tmp", "git", "recipes", "locks", "peer-trees", "source-trees"] { mkdir("${opts.home}/$d")? }
     if opts.registry != "" { opts.registry = absolute(normalize_path(opts.registry))? }
     Engine { options: opts }
 }
 
 pub fn Engine.search(engine: Engine, term: str) -> Vec<Listing> needs { Machine } fails { Problem } {
-    let run = begin_read(engine)?
+    let run = begin(engine)?
     defer { finish(run) }
+    let registry = registry_reader(run.cfg.home)?
+    defer { casket.close_fd(registry) }
     search_registry(registry_path(run.cfg)?, term)?
 }
 
 pub fn Engine.info(engine: Engine, address: str) -> PackageInfo needs { Machine } fails { Problem } {
     check_packages([address.clone()])?
-    let run = begin_read(engine)?
+    let run = begin(engine)?
     defer { finish(run) }
+    let registry = registry_reader(run.cfg.home)?
+    defer { casket.close_fd(registry) }
     package_info(registry_path(run.cfg)?, address)?
 }
 
 pub fn Engine.versions(engine: Engine, name: str) -> Versions needs { Machine } fails { Problem } {
     if !word(name) { fail usage("expected a package name without a version: $name") }
-    let run = begin_read(engine)?
+    let run = begin(engine)?
     defer { finish(run) }
+    let registry = registry_reader(run.cfg.home)?
+    defer { casket.close_fd(registry) }
     list_versions(registry_path(run.cfg)?, name)?
 }
 
@@ -217,11 +229,11 @@ pub fn Engine.environment(engine: Engine, target: Target) -> Environment needs {
     let run = begin(engine)?
     defer { finish(run) }
     let cfg = run.cfg.clone()
-    cfg.launch = true
     let build = build_for_activation(resolve(cfg, target, false)?)?
     let dirs = command_dirs(build)?
     dirs.push("${run.cfg.root}/bin")
-    Environment { build, directories: dirs }
+    let leases = lease_outputs(cfg.home, build)?
+    Environment { build, directories: dirs, leases }
 }
 
 pub fn Engine.install(engine: Engine, packages: Vec<str>) -> Vec<Change> needs { Machine } fails { Problem } {
@@ -272,8 +284,10 @@ priv fn installed(home: str) -> Vec<Installed> needs { Machine } fails { Problem
 }
 
 pub fn Engine.list(engine: Engine) -> Vec<Installed> needs { Machine } fails { Problem } {
-    let run = begin_read(engine)?
+    let run = begin(engine)?
     defer { finish(run) }
+    let profile = store_lock("${run.cfg.home}/locks/profile", true)?
+    defer { casket.close_fd(profile) }
     installed(run.cfg.home)?
 }
 
@@ -301,8 +315,10 @@ pub fn Engine.rollback(engine: Engine) -> Vec<Change> needs { Machine } fails { 
 }
 
 pub fn Engine.gc(engine: Engine, apply: bool) -> Vec<str> needs { Machine } fails { Problem } {
-    let run = if apply { begin(engine)? } else { begin_read(engine)? }
+    let run = open_session(engine, !apply)?
     defer { finish(run) }
+    let profile = store_lock("${run.cfg.home}/locks/profile", true)?
+    defer { casket.close_fd(profile) }
     collect(run.cfg, apply)?
 }
 
@@ -315,7 +331,7 @@ pub fn Engine.pack(engine: Engine, directory: str, target: Target) -> CacheResul
     let cfg = run.cfg.clone()
     cfg.full = true
     let build = build_resolved(resolve(cfg, target, false)?)?
-    pack_records(normalize_path(directory), root_paths(build))?
+    pack_records(cfg, normalize_path(directory), root_paths(build))?
 }
 
 pub fn Engine.restore(engine: Engine, location: str, digest: str) -> CacheResult needs { Machine } fails { Problem } {

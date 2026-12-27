@@ -112,6 +112,14 @@ static int snapshot_link(const char *rel, const char *target, int mode, const ch
 struct seen {
     char **keys;
     size_t cap, len;
+#ifndef _WIN32
+    int root;
+    struct dir_mode {
+        char *path;
+        mode_t mode;
+    } *dirs;
+    size_t ndirs, capacity;
+#endif
 };
 static size_t seen_slot(struct seen *s, const char *key) {
     size_t h = 14695981039346656037ULL;
@@ -123,7 +131,9 @@ static size_t seen_slot(struct seen *s, const char *key) {
 }
 static int seen_add(struct seen *s, const char *rel, int dir, int strict) {
     if (s->len * 2 >= s->cap) {
-        struct seen grown = {calloc(s->cap ? s->cap * 2 : 1024, sizeof(char *)), s->cap ? s->cap * 2 : 1024, s->len};
+        struct seen grown = *s;
+        grown.cap = s->cap ? s->cap * 2 : 1024;
+        grown.keys = calloc(grown.cap, sizeof *grown.keys);
         if (!grown.keys)
             return fail("out of memory");
         for (size_t i = 0; i < s->cap; i++)
@@ -172,6 +182,103 @@ static int fresh_member(const char *file) {
     return lstat(file, &st) != 0 && errno == ENOENT;
 #endif
 }
+#ifndef _WIN32
+// archive_write_disk probes umask(0), changing the embedding process's mask.
+// Keep libarchive's decoder, but create entries relative to a private root.
+// Never follow a symlink on either side of a hardlink or in a parent path.
+static int member_parent(int root, char *path, char **leaf, int create) {
+    size_t n = strlen(path);
+    while (n && path[n - 1] == '/')
+        path[--n] = 0;
+    int fd = fcntl(root, F_DUPFD_CLOEXEC, 0);
+    for (char *slash; fd >= 0 && (slash = strchr(path, '/')); path = slash + 1) {
+        *slash = 0;
+        if (!*path || !strcmp(path, "."))
+            continue;
+        int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+        int next = openat(fd, path, flags);
+        if (next < 0 && errno == ENOENT && create && !mkdirat(fd, path, 0755) && !fchmodat(fd, path, 0755, 0))
+            next = openat(fd, path, flags);
+        int err = errno;
+        close(fd);
+        fd = next;
+        errno = err;
+    }
+    *leaf = path;
+    return fd;
+}
+// Keep directories accessible until their contents have been written, then
+// apply final modes to descendants first. Strict records can contain 0555 dirs.
+static int dir_order(const void *a, const void *b) {
+    return strcmp(((const struct dir_mode *)b)->path, ((const struct dir_mode *)a)->path);
+}
+static int defer_mode(struct seen *s, const char *rel, mode_t mode) {
+    if (s->ndirs == s->capacity) {
+        size_t cap = s->capacity ? 2 * s->capacity : 64;
+        struct dir_mode *dirs = realloc(s->dirs, cap * sizeof *dirs);
+        if (!dirs)
+            return fail("out of memory");
+        s->dirs = dirs;
+        s->capacity = cap;
+    }
+    char *path = strdup(rel);
+    if (!path)
+        return fail("out of memory");
+    s->dirs[s->ndirs++] = (struct dir_mode){path, mode};
+    return 0;
+}
+static int write_member(struct seen *s, struct archive *a, const char *rel, int type, mode_t perm,
+                        la_int64_t size, const char *sym, const char *hard, int strict) {
+    char path[PATH_MAX], *name;
+    strcpy(path, rel); // bounded and validated by extract()
+    int parent = member_parent(s->root, path, &name, !strict);
+    if (parent < 0)
+        return fail("archive parent of %s: %s", rel, strerror(errno));
+    int rc = 0, created;
+    if (hard) {
+        char target[PATH_MAX], *base;
+        strcpy(target, hard);
+        int from = member_parent(s->root, target, &base, 0);
+        struct stat st;
+        if (from < 0 || size || fstatat(from, base, &st, AT_SYMLINK_NOFOLLOW) || !S_ISREG(st.st_mode)) {
+            if (from >= 0)
+                close(from);
+            close(parent);
+            return fail("invalid hardlink: %s", rel);
+        }
+        created = linkat(from, base, parent, name, 0);
+        int err = errno;
+        close(from);
+        errno = err;
+    } else if (type == AE_IFDIR) {
+        created = mkdirat(parent, name, 0755);
+        if (!created && fchmodat(parent, name, 0755, 0))
+            rc = fail("chmod %s: %s", rel, strerror(errno));
+        if (!created && !rc && perm != 0755)
+            rc = defer_mode(s, rel, perm);
+    } else if (type == AE_IFLNK) {
+        created = symlinkat(sym, parent, name);
+    } else {
+        int fd = openat(parent, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        created = fd;
+        if (fd >= 0) {
+            if (archive_read_data_into_fd(a, fd) != ARCHIVE_OK)
+                rc = fail("extracting %s: %s", rel, archive_error_string(a));
+            // A final hole in a sparse archive member need not issue a write.
+            else if (ftruncate(fd, size) || fchmod(fd, perm))
+                rc = fail("extracting %s: %s", rel, strerror(errno));
+            if (close(fd) && !rc)
+                rc = fail("closing %s: %s", rel, strerror(errno));
+        }
+    }
+    // Preserve NO_OVERWRITE when composing multiple upstream archives.
+    if (created < 0 && (strict || (errno != EEXIST && errno != EISDIR)))
+        rc = fail("extracting %s: %s", rel, strerror(errno));
+    close(parent);
+    return rc;
+}
+#endif
+
 static int extract(struct archive *a, const char *dest, int mode, const char *prefix, struct seen *seen, char **top) {
     struct archive_entry *e;
     int rc, count = 0, entries = 0, strict = mode >= UNPACK_RECORD, root_seen = 0;
@@ -243,23 +350,31 @@ static int extract(struct archive *a, const char *dest, int mode, const char *pr
             if (!fresh_member(file))
                 return fail("colliding snapshot path: %s", name);
         }
+        mode_t perm = archive_entry_perm(e) & 0777;
+        if (mode != UNPACK_PLAIN && !strict)
+            perm = type == AE_IFDIR ? 0755 : (perm & 0111 ? 0755 : 0644);
+        const char *link = NULL;
         if (archive_entry_hardlink(e)) {
-            const char *link = member(archive_entry_hardlink(e), mode, prefix);
+            link = member(archive_entry_hardlink(e), mode, prefix);
             char target[PATH_MAX];
             if (!link || !safe(link) ||
                 snprintf(target, sizeof target, "%s/%s", dest, link) >= (int)sizeof target)
                 return fail("invalid hardlink");
+#ifdef _WIN32
             archive_entry_set_hardlink(e, target);
+#endif
         }
+#ifdef _WIN32
         archive_entry_set_pathname(e, file);
-        mode_t perm = archive_entry_perm(e) & 0777;
-        if (mode != UNPACK_PLAIN && !strict)
-            perm = type == AE_IFDIR ? 0755 : (perm & 0111 ? 0755 : 0644);
         archive_entry_set_perm(e, perm);
         if (archive_read_extract(a, e,
                                  ARCHIVE_EXTRACT_SECURE_SYMLINKS | ARCHIVE_EXTRACT_SECURE_NODOTDOT |
                                      ARCHIVE_EXTRACT_PERM | ARCHIVE_EXTRACT_NO_OVERWRITE) != ARCHIVE_OK)
             return fail("extracting %s: %s", file, archive_error_string(a));
+#else
+        if (write_member(seen, a, rel, type, perm, size, sym, link, strict))
+            return -1;
+#endif
         count++;
     }
     if (rc != ARCHIVE_EOF)
@@ -273,7 +388,24 @@ static int extract(struct archive *a, const char *dest, int mode, const char *pr
 static int unpack(struct archive *a, const char *dest, int mode, const char *prefix) {
     struct seen seen = {0};
     char *top = NULL;
+#ifndef _WIN32
+    seen.root = open(dest, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (seen.root < 0)
+        return fail("opening %s: %s", dest, strerror(errno));
+#endif
     int rc = extract(a, dest, mode, prefix, &seen, &top);
+#ifndef _WIN32
+    if (seen.ndirs > 1)
+        qsort(seen.dirs, seen.ndirs, sizeof *seen.dirs, dir_order);
+    for (size_t i = 0; i < seen.ndirs; i++) {
+        struct dir_mode d = seen.dirs[i];
+        if (!rc && fchmodat(seen.root, d.path, d.mode, 0))
+            rc = fail("chmod %s: %s", d.path, strerror(errno));
+        free(d.path);
+    }
+    free(seen.dirs);
+    close(seen.root);
+#endif
     for (size_t i = 0; i < seen.cap; i++)
         free(seen.keys[i]);
     free(seen.keys);
@@ -347,8 +479,10 @@ int thorn_unpack_runtime(const char *dest) {
     archive_read_free(a);
     return rc;
 }
+// SOURCE streams exactly the archive PACK would see after a normalized COPY.
+// In particular, the root .git entry disappears while nested ones remain.
+enum { COPY, MERGE, SEAL, REMOVE, PACK, SOURCE };
 #ifdef _WIN32
-enum { COPY, MERGE, SEAL, REMOVE, PACK };
 #include "archive_win.c"
 #else
 static int order(const FTSENT **a, const FTSENT **b) { return strcmp((*a)->fts_name, (*b)->fts_name); }
@@ -372,13 +506,15 @@ static int file_copy(const char *src, const char *dst, int mode) {
             }
     }
     close(in);
+    // A caller's umask must never change source identities.
+    if (!err && fchmod(out, mode))
+        err = errno;
     if (out >= 0 && close(out) && !err)
         err = errno;
     return err ? fail("copy %s to %s: %s", src, dst, strerror(err)) : 0;
 }
 // One physical walk for copying, composing a tool prefix, sealing and deleting.
 // Do not follow symlinks, including at collisions when joining two tool trees.
-enum { COPY, MERGE, SEAL, REMOVE, PACK };
 static int walk(const char *src, const char *dst, int op, struct archive *out) {
     char *paths[] = {(char *)src, NULL};
     FTS *tree = fts_open(paths, FTS_PHYSICAL | FTS_NOCHDIR, order);
@@ -387,7 +523,7 @@ static int walk(const char *src, const char *dst, int op, struct archive *out) {
     int rc = 0;
     size_t len = strlen(src);
     FTSENT *p;
-    while ((p = fts_read(tree))) {
+    while ((errno = 0, p = fts_read(tree))) {
         const char *path = p->fts_path, *rel = path + len;
         if (*rel == '/')
             rel++;
@@ -407,8 +543,11 @@ static int walk(const char *src, const char *dst, int op, struct archive *out) {
         }
         if (p->fts_info == FTS_DP)
             continue;
-        if (op == COPY && !strcmp(rel, ".git")) {
-            fts_set(tree, p, FTS_SKIP);
+        if ((op == COPY || op == SOURCE) && !strcmp(rel, ".git")) {
+            if (p->fts_info == FTS_D && fts_set(tree, p, FTS_SKIP)) {
+                rc = fail("skipping %s: %s", path, strerror(errno));
+                break;
+            }
             continue;
         }
         int dir = p->fts_info == FTS_D, sym = p->fts_info == FTS_SL || p->fts_info == FTS_SLNONE;
@@ -432,13 +571,13 @@ static int walk(const char *src, const char *dst, int op, struct archive *out) {
             }
             target[n] = 0;
         }
-        if (op == PACK) {
+        if (op == PACK || op == SOURCE) {
             if (!*rel)
                 continue;
             struct archive_entry *e = archive_entry_new();
             archive_entry_set_pathname(e, rel);
             archive_entry_set_filetype(e, dir ? AE_IFDIR : sym ? AE_IFLNK : AE_IFREG);
-            archive_entry_set_perm(e, sym ? 0777 : p->fts_statp->st_mode & 0777);
+            archive_entry_set_perm(e, sym ? 0777 : op == SOURCE ? mode : p->fts_statp->st_mode & 0777);
             archive_entry_set_mtime(e, 0, 0);
             if (sym)
                 archive_entry_set_symlink(e, target);
@@ -448,21 +587,34 @@ static int walk(const char *src, const char *dst, int op, struct archive *out) {
                 rc = fail("packing %s: %s", path, archive_error_string(out));
             archive_entry_free(e);
             if (!rc && !dir && !sym) {
-                FILE *f = fopen(path, "rb");
+                int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
                 char buf[65536];
-                size_t n;
-                if (!f) {
-                    rc = fail("reading %s", path);
+                if (fd < 0) {
+                    rc = fail("reading %s: %s", path, strerror(errno));
                     break;
                 }
-                while ((n = fread(buf, 1, sizeof buf, f)))
-                    if (archive_write_data(out, buf, n) != (ssize_t)n) {
+                off_t left = p->fts_statp->st_size;
+                for (;;) {
+                    ssize_t n = read(fd, buf, sizeof buf);
+                    if (n < 0 && errno == EINTR)
+                        continue;
+                    if (n < 0) {
+                        rc = fail("reading %s: %s", path, strerror(errno));
+                        break;
+                    }
+                    if (n > left || (!n && left)) {
+                        rc = fail("file changed while packing %s", path);
+                        break;
+                    }
+                    if (!n)
+                        break;
+                    if (archive_write_data(out, buf, n) != n) {
                         rc = fail("writing archive");
                         break;
                     }
-                if (ferror(f))
-                    rc = fail("reading %s", path);
-                fclose(f);
+                    left -= n;
+                }
+                close(fd);
             }
             if (rc)
                 break;
@@ -474,8 +626,13 @@ static int walk(const char *src, const char *dst, int op, struct archive *out) {
         }
         if (dir) {
             struct stat st;
-            if (mkdir(to, 0755) && (errno != EEXIST || lstat(to, &st) || !S_ISDIR(st.st_mode))) {
+            int made = mkdir(to, 0755) == 0;
+            if (!made && (errno != EEXIST || lstat(to, &st) || !S_ISDIR(st.st_mode))) {
                 rc = fail("directory conflict: %s", to);
+                break;
+            }
+            if (made && op == COPY && chmod(to, 0755)) {
+                rc = fail("chmod %s: %s", to, strerror(errno));
                 break;
             }
         } else if (sym)
@@ -488,7 +645,10 @@ static int walk(const char *src, const char *dst, int op, struct archive *out) {
         if (rc)
             break;
     }
-    fts_close(tree);
+    if (!p && errno)
+        rc = fail("walking %s: %s", src, strerror(errno));
+    if (fts_close(tree) && !rc)
+        rc = fail("closing %s: %s", src, strerror(errno));
     return rc;
 }
 #endif
@@ -500,7 +660,7 @@ static la_ssize_t hash_write(struct archive *a, void *ctx, const void *buf, size
     (void)a;
     return sha_update((struct sha_ctx *)ctx, buf, len) ? (la_ssize_t)len : -1;
 }
-const char *thorn_pack(const char *src, const char *dst) {
+static const char *pack_tree(const char *src, const char *dst, int op) {
     struct archive *out = archive_write_new();
     struct sha_ctx ctx = {0};
     unsigned char d[32];
@@ -513,7 +673,7 @@ const char *thorn_pack(const char *src, const char *dst) {
     } else if (!sha_init(&ctx) || archive_write_open(out, &ctx, NULL, hash_write, NULL))
         rc = fail("initializing tree digest");
     if (!rc)
-        rc = walk(src, "", PACK, out);
+        rc = walk(src, "", op, out);
     if (archive_write_close(out) != ARCHIVE_OK && !rc)
         rc = fail("closing archive: %s", archive_error_string(out));
     archive_write_free(out);
@@ -522,3 +682,6 @@ const char *thorn_pack(const char *src, const char *dst) {
     sha_free(&ctx);
     return rc ? NULL : *dst ? thorn_sha(dst) : hex(d);
 }
+const char *thorn_pack(const char *src, const char *dst) { return pack_tree(src, dst, PACK); }
+const char *thorn_digest_source(const char *src) { return pack_tree(src, "", SOURCE); }
+const char *thorn_pack_source(const char *src, const char *dst) { return pack_tree(src, dst, SOURCE); }

@@ -112,6 +112,8 @@ priv fn fingerprint_file(home: str, p: Peer) -> str {
 
 priv fn remember_builder(home: str, peer: Peer, builder: PeerBuilder) needs { Machine } fails { Problem } {
     let file = fingerprint_file(home, peer)
+    let fd = step_lock("$file.lock")?
+    defer { casket.close_fd(fd) }
     let body = std.json.encode(builder)
     if !exists(file)? || read(file)? != body { write(file, body)? }
 }
@@ -314,10 +316,10 @@ priv fn upload_record(cfg: Config, mut link: PeerLink, work: str, id: str, expec
     let _ = rpc(mut link, "put_record", std.json.encode(PeerRecord { record }), blob, "stored", "")?
 }
 
-priv fn upload_tree(mut link: PeerLink, candidate: Candidate) needs { Machine } fails { Problem } {
+priv fn upload_tree(cfg: Config, mut link: PeerLink, candidate: Candidate) needs { Machine } fails { Problem } {
     let blob = "${candidate.work}/tree.tar.zst"
     defer { if exists(blob) ?? false { clean(blob) } }
-    let sum = Sys.pack(c("${candidate.work}/src")?, c(blob)?) ?? fail problem(Sys.error() ?? "cannot pack source tree")
+    let sum = Sys.pack_source(c(stage_snapshot(cfg, candidate)?)?, c(blob)?) ?? fail problem(Sys.error() ?? "cannot pack source tree")
     let source = PutSource { kind: "tree", digest: candidate.identity.source.clone(), blob: sum }
     let _ = rpc(mut link, "put_source", std.json.encode(source), blob, "stored", "")?
 }
@@ -357,7 +359,7 @@ priv fn prepare_remote(cfg: Config, site: Site, mut link: PeerLink, s: Step, c: 
             fail fault(.Integrity, "peer holds a conflicting input: ${dep.id}", "")
         }
     }
-    if want.trees.len() > 0 { upload_tree(mut link, c)? }
+    if want.trees.len() > 0 { upload_tree(cfg, mut link, c)? }
     // A peer may fetch pinned archives itself only with both permissions.
     // Credentials for private assets always stay on the coordinator.
     if !network {
@@ -382,7 +384,7 @@ priv fn prepare_remote(cfg: Config, site: Site, mut link: PeerLink, s: Step, c: 
 priv fn download_result(cfg: Config, mut link: PeerLink, s: Step, c: Candidate, sum: str, reused: bool)
     -> Built needs { Machine } fails { Problem } {
     let verified = get_record(cfg, mut link, c, sum)?
-    accept_hit(cfg, s, c, Hit { path: "${peer_stage(cfg, c)}/record", sum: verified }, reused)?
+    accept_hit(cfg, s, c, Hit { path: "${peer_stage(cfg, c)}/record", sum: verified }, reused, 0)?
 }
 
 // A lost acknowledgement does not authorize a second execution. Reconnect
@@ -401,7 +403,7 @@ priv fn reconcile(cfg: Config, site: Site, s: Step, c: Candidate) -> Built needs
 
 priv fn remote_ready(cfg: Config, site: Site, mut link: PeerLink, s: Step, c: Candidate)
     -> Option<Built> needs { Machine } fails { Problem } {
-    let reply = try { poll_response(mut link, "built", 2000000)? } catch {
+    let reply = try { poll_response(mut link, "built", 500000)? } catch {
         err => {
             if err.kind is .Io && link.pending { return .Some { value: reconcile(cfg, site, s, c)? } }
             fail err
@@ -434,97 +436,59 @@ priv fn choose_site(cfg: Config, sites: Vec<Site>, c: Candidate, active: Vec<u64
     best
 }
 
-priv struct Pending { index: u64, site: u64, link: PeerLink, done: bool = false }
+priv struct Pending { index: u64, site: u64, link: PeerLink }
 
-// Each wave owns all its linear IoChild handles. An error in any job aborts
-// and reaps every pending sibling before control can return to local workers.
-priv fn remote_wave(cfg: Config, p: Plan, plans: Vec<Option<Candidate>>, ready: Vec<u64>, mut sites: Vec<Site>,
-    mut tried: Vec<Vec<u64>>, mut built: Vec<Built>) -> bool needs { Machine } fails { Problem } {
-    let jobs: Vec<Pending> = []
-    defer { jobs.drain_with(|move job: Pending| { close_peer(move job.link) }) }
-    let active: Vec<u64> = []
-    for _ in sites { active.push(0) }
-    let attempted = false
-    for at in 0..ready.len() {
-        let i = ready[at]
-        if built[i].dest != "" { continue }
-        let c = plans[i].clone() ?? fail problem("missing remote candidate")
-        let j = choose_site(cfg, sites, c, active, tried[at]) ?? { continue }
-        attempted = true
-        tried[at].push(j)
-        let site = sites[j]
-        let link = try { connect_peer(site.peer, cfg.options.cancel_on_signal)? } catch {
-            Problem { kind: .Io, message, .. } => { notice(.Miss, site.peer.name, message); continue },
-            other => fail other,
-        }
-        let k = jobs.len()
-        jobs.push(Pending { index: i, site: j, link: move link })
-        let result = try { prepare_remote(cfg, site, mut jobs[k].link, p.steps[i], c, built)? } catch {
-            Problem { kind: .Io, message, .. } => {
-                jobs[k].done = true
-                notice(.Miss, site.peer.name, message)
-                continue
-            },
-            other => fail other,
-        }
-        if result is .Some { value } { jobs[k].done = true; built[i] = value.clone() }
-        else { active[j] += 1 }
+// A submitted request and its pipe live in the scheduler, alongside local
+// workers. Free the pipe as soon as that one job finishes, including errors.
+priv fn close_pending(mut jobs: Vec<Pending>, at: u64) needs { Machine } fails { Problem } {
+    let job = jobs.swap_remove(at) ?? fail problem("missing peer job")
+    close_peer(move job.link)
+}
+
+priv fn submit_remote(cfg: Config, i: u64, j: u64, site: Site, s: Step, c: Candidate, built: Vec<Built>,
+    mut jobs: Vec<Pending>) -> Option<Built> needs { Machine } fails { Problem } {
+    let link = connect_peer(site.peer, cfg.options.cancel_on_signal)?
+    let at = jobs.len()
+    jobs.push(Pending { index: i, site: j, link: move link })
+    let result = try { prepare_remote(cfg, site, mut jobs[at].link, s, c, built)? } catch {
+        err => {
+            close_pending(mut jobs, at)?
+            fail err
+        },
     }
-    loop {
-        let waiting = false
-        for k in 0..jobs.len() {
-            if jobs[k].done { continue }
-            let i = jobs[k].index
-            let j = jobs[k].site
-            // Borrow the plan instead of copying a script on each timeout.
-            let result = try {
-                if plans[i] is .Some { value } { remote_ready(cfg, sites[j], mut jobs[k].link, p.steps[i], value)? }
-                else { fail problem("missing remote candidate") }
-            } catch {
-                err => {
-                    if jobs[k].link.busy {
-                        jobs[k].done = true
-                        notice(.Miss, sites[j].peer.name, err.message)
-                        continue
-                    }
+    if result is .Some { .. } { close_pending(mut jobs, at)? }
+    result
+}
+
+priv fn poll_remote(cfg: Config, p: Plan, plans: Vec<Option<Candidate>>, mut jobs: Vec<Pending>,
+    mut sites: Vec<Site>, mut built: Vec<Built>, mut states: Vec<StepState>) -> bool needs { Machine } fails { Problem } {
+    let changed = false
+    let at: u64 = 0
+    while at < jobs.len() {
+        let i = jobs[at].index
+        let j = jobs[at].site
+        let result = try {
+            if plans[i] is .Some { value } { remote_ready(cfg, sites[j], mut jobs[at].link, p.steps[i], value)? }
+            else { fail problem("missing remote candidate") }
+        } catch {
+            err => {
+                if !jobs[at].link.busy {
                     let issue = err.clone()
                     issue.step = step_label(p.steps[i])
                     fail issue
-                },
-            }
-            if result is .Some { value } {
-                built[i] = value.clone()
-                sites[j].present.push(PeerDigest { id: leaf(parent(value.dest)), digest: value.digest.clone() })
-                jobs[k].done = true
-            } else { waiting = true }
+                }
+                notice(.Miss, sites[j].peer.name, err.message)
+                .None
+            },
         }
-        if !waiting { break }
+        if result is .Some { value } {
+            built[i] = value.clone()
+            sites[j].present.push(PeerDigest { id: leaf(parent(value.dest)), digest: value.digest.clone() })
+            close_step(mut states[i])
+        } else if !jobs[at].link.busy { at += 1; continue }
+        states[i].remote = false
+        close_pending(mut jobs, at)?
+        changed = true
     }
-    attempted
-}
-
-priv fn dispatch_batch(cfg: Config, local: PeerBuilder, p: Plan, plans: Vec<Option<Candidate>>, ready: Vec<u64>,
-    mut sites: Vec<Site>, mut built: Vec<Built>) -> Vec<u64> needs { Machine } fails { Problem } {
-    let remote: Vec<u64> = []
-    let tried: Vec<Vec<u64>> = []
-    for i in ready {
-        if cfg.options.prefer_peer || p.steps[i].action.runsOn != local.platform {
-            remote.push(i)
-            tried.push([])
-        }
-    }
-    if remote.len() != 0 {
-        while remote_wave(cfg, p, plans, remote, mut sites, mut tried, mut built)? { () }
-    }
-    let native: Vec<u64> = []
-    for i in ready {
-        if built[i].dest != "" { continue }
-        let a = p.steps[i].action
-        if a.runsOn != local.platform {
-            let kind: Fault = if cfg.options.offline { .Offline } else { .NotFound }
-            fail fault(kind, "${a.name}: no available ${a.runsOn} builder", "check peer capacity, fingerprint, privacy and network permissions")
-        }
-        native.push(i)
-    }
-    native
+    changed
 }

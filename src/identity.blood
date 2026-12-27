@@ -27,6 +27,7 @@ priv fn builder_can_script(b: PeerBuilder) -> bool {
 }
 
 priv fn local_builder(cfg: Config) -> PeerBuilder needs { Machine } fails { Problem } {
+    ensure_runtime(cfg)?
     let platform = host_platform()?
     // A host without a CLT receipt can still serve records and run non-script actions.
     let toolchain = try { local_toolchain()? } catch { _ => "" }

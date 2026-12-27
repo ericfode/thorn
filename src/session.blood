@@ -24,7 +24,6 @@ priv struct Config {
     pins: Pins = .Read
     locked: bool = false
     transient: bool = false
-    launch: bool = false
     full: bool = false
     cache_origin: str = "https://anoma.ly/thorn/cache/v1"
     // Independent keys for the trusted local publisher and the Cloudflare builder.
@@ -34,7 +33,7 @@ priv struct Config {
     ]
 }
 
-// Steps of one run wait for each other silently.
+// Internal resource locks never infer ownership from file existence.
 priv fn step_lock(path: str) -> i32 needs { Machine } fails { Problem } {
     let fd = Sys.lock(c(path)?, 0)
     ok(fd)?
@@ -45,22 +44,27 @@ priv fn store_lock(path: str, shared: bool) -> i32 needs { Machine } fails { Pro
     let mode: i32 = if shared { 1 } else { 0 }
     let fd = Sys.lock(c(path)?, mode | 2)
     if fd == -2 {
-        notify(.Waiting, path)
+        let reason = if path.ends_with("/lock") || path.ends_with("/home-admission") { "home" } else { leaf(path).split("-")[0].clone() }
+        Events.emit(Progress { phase: .Waiting, subject: path.clone(), wait_reason: reason })
         fd = Sys.lock(c(path)?, mode)
     }
     ok(fd)?
     fd
 }
 
-// Hold the store lock for an operation, not the lifetime of an Engine.
-// Even a failed operation releases it and discards its temporary tree.
-// Readers of the registry, profile or store share the lock; writers take it alone.
+// All ordinary operations hold SH from before workspace creation through
+// cleanup. Destructive GC starts with EX and is the only workspace sweeper.
+// No session ever upgrades its home lock.
 priv struct Session { fd: i32, cfg: Config }
-priv fn begin(engine: Engine) -> Session needs { Machine } fails { Problem } { open_session(engine, false)? }
-priv fn begin_read(engine: Engine) -> Session needs { Machine } fails { Problem } { open_session(engine, true)? }
+priv fn begin(engine: Engine) -> Session needs { Machine } fails { Problem } { open_session(engine, true)? }
 
 priv fn open_session(engine: Engine, shared: bool) -> Session needs { Machine } fails { Problem } {
-    let fd = store_lock("${engine.options.home}/lock", shared)?
+    let home = engine.options.home
+    // Close admission before GC waits for readers to drain. Peer RPCs use
+    // try-lock directly, since an existing reader may be awaiting a reply.
+    let admission = store_lock("$home/locks/home-admission", shared)?
+    defer { casket.close_fd(admission) }
+    let fd = store_lock("$home/lock", shared)?
     locked_session(engine.options, fd, shared)?
 }
 
@@ -90,7 +94,7 @@ priv fn locked_session(opts: Options, fd: i32, shared: bool) -> Session needs { 
     }
     if !shared { sweep(home)? }
     tmp = temp(home)?
-    let root = runtime(home, tmp)?
+    let root = "$home/runtime/${Sys.assets() ?? fail problem("missing runtime assets")}"
     let cfg = Config {
         home: home.clone(), options: opts.clone(), tmp: tmp.clone(), root,
         registry: "", platform: host_platform()?,

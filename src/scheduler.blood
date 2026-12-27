@@ -1,84 +1,97 @@
 namespace thorn;
 
-priv fn run_step(cfg: Config, plans: Vec<Option<Candidate>>, p: Plan, built: Vec<Built>, i: u64) -> Built needs { Machine } fails { Problem } {
-    try { build_step(cfg, p.steps[i], plans[i].clone() ?? fail problem("missing step"), built)? } catch {
-        err => {
-            let failed = err.clone()
-            failed.step = step_label(p.steps[i])
-            fail failed
-        },
-    }
+// A coordinator owns the flight through remote dispatch or a local commit.
+// The shorter record lock is never used to elect an outgoing RPC client.
+priv fn try_flight(cfg: Config, key: str) -> i32 needs { Machine } fails { Problem } {
+    let fd = provide { std.mem.Arena } { Sys.lock(c("${cfg.home}/locks/flight-$key")?, 2) }
+    if fd != -2 { ok(fd)? }
+    fd
 }
 
-// Workers record their progress for the parent, so a host's Events layer
-// only ever runs in the host process.
-priv layer Spool: Events needs { Runtime } {
-    fn emit(update: Progress) {
-        let path = Sys.spool() ?? { return }
-        try {
-            let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
-            let line = "${std.json.encode(update)}\n"
-            try { std.sys.Fs.write_all(fd, std.bytes.of_str(line))? } catch { std.sys.IoError { .. } => () }
-            std.sys.close_quiet(move fd)
-        } catch { std.sys.IoError { .. } => () }
-    }
+priv struct StepState {
+    checked: bool = false
+    flight: i32 = -1
+    fetched: bool = false
+    tried: Vec<u64> = []
+    remote: bool = false
+    prepared: bool = false
+    source: str = ""
+    record: i32 = -1
+    worker: i32 = -1
+    grant: Grant = Grant {}
+    waiting: str = ""
+    since: u64 = 0
 }
 
-priv fn replay(path: str) needs { Machine } fails { Problem } {
-    if !exists(path)? { return }
-    for line in read(path)?.split("\n") {
-        if line == "" { continue }
-        Events.emit(std.json.decode<Progress>(line) ?? fail problem("invalid worker event"))
-    }
+priv fn close_step(mut state: StepState) needs { Machine } {
+    if state.worker >= 0 { Sys.cancel_worker(state.worker) }
+    release_grant(state.grant)
+    if state.record >= 0 { casket.close_fd(state.record) }
+    if state.flight >= 0 { casket.close_fd(state.flight) }
+    state = StepState {}
 }
 
-// Local fork workers never inherit a live peer pipe. Darwin and Windows run
-// local actions serially, independently of the number of remote jobs.
-priv fn local_batch(cfg: Config, p: Plan, plans: Vec<Option<Candidate>>, ready: Vec<u64>, mut built: Vec<Built>)
-    needs { Machine } fails { Problem } {
-    if ready.len() == 0 { return }
-    if ready.len() == 1 || !std.os.linux() {
-        for i in ready { built[i] = run_step(cfg, plans, p, built, i)? }
-        return
+priv fn step_progress(phase: Phase, s: Step, key: str, wait_reason: str, waited_ms: u64) needs { Events } {
+    Events.emit(Progress {
+        phase, subject: s.action.name.clone(), version: s.version.clone(),
+        key: key.clone(), wait_reason: wait_reason.clone(), waited_ms,
+    })
+}
+
+priv fn waited(state: StepState) -> u64 needs { std.sys.Clock } {
+    if state.waiting == "" { 0 } else { (std.sys.Clock.now() - state.since) / 1000000 }
+}
+
+priv fn wait_for(mut state: StepState, s: Step, c: Candidate, reason: str) needs { Events, std.sys.Clock } {
+    if state.waiting == reason { return }
+    if state.waiting == "" { state.since = std.sys.Clock.now() }
+    state.waiting = reason.clone()
+    step_progress(.Waiting, s, c.key, reason, waited(state))
+}
+
+priv fn poll_local(cfg: Config, s: Step, c: Candidate, mut state: StepState) -> Option<Built> needs { Machine } fails { Problem } {
+    let rc = Sys.poll_worker(state.worker)
+    if rc == 0 { return .None }
+    state.worker = -1
+    release_grant(state.grant)
+    state.grant = Grant {}
+    ok(rc)?
+    let sum = action_result(c.work, s)?
+    // The worker never touches the store. In particular, a rejected network
+    // output is still private when the coordinator checks the project's pin.
+    let result = finish_step(cfg, s, c, sum, false)?
+    publish("${c.work}/record", "${cfg.home}/store/${c.id}")?
+    close_step(mut state)
+    .Some { value: result }
+}
+
+// No permit is acquired for the recheck, a raw download or source staging.
+// A busy server writer or a busy CPU pool yields to other ready work.
+priv fn start_local(cfg: Config, s: Step, candidate: Candidate, built: Vec<Built>, want: u64, mut state: StepState)
+    -> Option<Built> needs { Machine } fails { Problem } {
+    let fd = Sys.lock(c("${cfg.home}/locks/store-${candidate.key}")?, 2)
+    if fd == -2 { wait_for(mut state, s, candidate, "store"); return .None }
+    ok(fd)?
+    defer { if state.record < 0 { casket.close_fd(fd) } }
+    let sum = stored_locked(cfg, candidate.id)?
+    if sum != "" {
+        let hit = Hit { path: "${cfg.home}/store/${candidate.id}", sum }
+        return .Some { value: accept_hit(cfg, s, candidate, hit, true, waited(state))? }
     }
-    let running: u64 = 0
-    defer { Sys.drain() }
-    for i in ready {
-        let child = Sys.worker(i, c("${cfg.tmp}/events-$i")?)
-        ok(child)?
-        if child == 0 {
-            // Never unwind through the parent's defers in a worker.
-            provide { Spool } {
-                try {
-                    let b = run_step(cfg, plans, p, built, i)?
-                    write_scratch("${cfg.tmp}/built-$i", std.json.encode(b))?
-                    casket.Native.end(0)
-                } catch {
-                    err => {
-                        try { write_scratch("${cfg.tmp}/failed-$i", std.json.encode(err))? } catch { _ => casket.Native.end(1) }
-                        casket.Native.end(0)
-                    },
-                }
-            }
-        }
-        running += 1
+    if !state.prepared {
+        prepare_inputs(cfg, s)?
+        if candidate.identity.source != "" { state.source = stage_snapshot(cfg, candidate)? }
+        state.prepared = true
     }
-    while running > 0 {
-        let done = Sys.finished()
-        if done < 0 { fail problem(Sys.error() ?? "worker failed") }
-        let i = done.to_u64()
-        replay("${cfg.tmp}/events-$i")?
-        if exists("${cfg.tmp}/failed-$i")? {
-            let err = read("${cfg.tmp}/failed-$i")?
-            fail std.json.decode<Problem>(err) ?? problem("invalid worker error")
-        }
-        if !exists("${cfg.tmp}/built-$i")? {
-            fail Problem { step: step_label(p.steps[i]), message: Sys.error() ?? "build worker failed" }
-        }
-        let data = read("${cfg.tmp}/built-$i")?
-        built[i] = try { std.json.decode<Built>(data)? } catch { _ => fail problem("invalid worker result") }
-        running -= 1
-    }
+    let refs = local_refs(s, built)?
+    let request = if s.action.archives.len() > 0 || s.action.files.len() > 0 { 1u64 } else { want }
+    state.grant = try_grant(cfg, request)?
+    let cores = state.grant.slots.len()
+    if cores == 0 { wait_for(mut state, s, candidate, "local-slot"); return .None }
+    state.record = fd
+    step_progress(action_phase(s.action), s, "", "", waited(state))
+    state.worker = start_action(cfg, candidate.identity, refs, candidate.work, state.source, cores)?
+    .None
 }
 
 // Walk backwards from unmet roots. A cache hit cuts only its own build
@@ -118,34 +131,163 @@ priv fn schedule(cfg: Config, modules: Vec<str>, p: Plan) -> Vec<Built> needs { 
     for i in 0..built.len() { if built[i].dest != "" { unmet[i] = false } }
     let sites = query_sites(cfg, plans, unmet, builders)?
     cached_roots(cfg, sites, p, plans, mut built)?
-    let needed = required_steps(p, built)?
+    // A local root can cut build edges but cannot vouch for a project
+    // fetch pin. Validate those actions even when absent from its runtime.
+    let graph = p.clone()
+    for i in 0..initial.len() {
+        if initial[i] && p.steps[i].action.network != "" && !graph.roots.contains(i) { graph.roots.push(i) }
+    }
+    let needed = required_steps(graph, built)?
+    let states: Vec<StepState> = []
+    for _ in p.steps { states.push(StepState {}) }
+    defer { for i in 0..states.len() { close_step(mut states[i]) } }
+    let jobs: Vec<Pending> = []
+    defer { jobs.drain_with(|move job: Pending| { close_peer(move job.link) }) }
+    let capacity = local_capacity(cfg.options)
+    let budget = if cfg.options.cores < capacity { cfg.options.cores } else { capacity }
     loop {
+        cancelled(cfg.options)?
+        let changed = poll_remote(cfg, p, plans, mut jobs, mut sites, mut built, mut states)?
+        let free = budget
+        for i in 0..states.len() {
+            if states[i].worker < 0 { continue }
+            if plans[i] is .Some { value } {
+                if poll_local(cfg, p.steps[i], value, mut states[i])? is .Some { value } {
+                    built[i] = value.clone()
+                    changed = true
+                }
+            }
+            free -= states[i].grant.slots.len()
+        }
+        // Scan the entire topological frontier before competing for CPUs.
+        // A busy flight is never a reason to stop the scan.
+        let remaining = false
         let ready: Vec<u64> = []
-        let keys: Vec<str> = []
-        let changed = false
         for i in 0..p.steps.len() {
             if !needed[i] || built[i].dest != "" { continue }
+            remaining = true
+            if states[i].worker >= 0 || states[i].remote { continue }
             let blocked = false
             for input in p.steps[i].inputs { if built[input.step].dest == "" { blocked = true; break } }
             if blocked { continue }
-            let plan = plans[i].clone() ?? fail problem("missing candidate")
-            if keys.contains(plan.key) { continue }
-            step_event(.Check, p.steps[i], "", i+1, p.steps.len())
-            if lookup(cfg, sites, plan)? is .Some { value } {
-                built[i] = accept_hit(cfg, p.steps[i], plan, value, true)?
-                changed = true
-                continue
+            if plans[i] is .Some { value: c } {
+                if !states[i].checked {
+                    step_event(.Check, p.steps[i], "", i+1, p.steps.len())
+                    states[i].checked = true
+                }
+                // Another producer may publish even while this caller's
+                // entire execution budget is occupied.
+                if local_hit(cfg, c)? is .Some { value } {
+                    built[i] = accept_hit(cfg, p.steps[i], c, value, true, waited(states[i]))?
+                    close_step(mut states[i])
+                    changed = true
+                    continue
+                }
+                ready.push(i)
+            } else { fail problem("missing candidate") }
+        }
+        if !remaining { break }
+
+        let active: Vec<u64> = []
+        for _ in sites { active.push(0) }
+        for job in jobs { active[job.site] += 1 }
+        let native: Vec<u64> = []
+        let queued: u64 = 0
+        for i in ready {
+            if plans[i] is .Some { value: c } {
+                let s = p.steps[i]
+                let foreign = s.action.runsOn != local.platform
+                let transfer = !states[i].fetched && !cfg.options.offline &&
+                    (sites.len() != 0 || (c.shareable && cfg.options.cache))
+                // Do not own a wide frontier of flights while those actions
+                // cannot start. A different coordinator may have free cores.
+                if queued >= free && !transfer && !foreign && !(cfg.options.prefer_peer && sites.len() > 0) {
+                    if states[i].flight >= 0 {
+                        casket.close_fd(states[i].flight)
+                        states[i].flight = -1
+                    }
+                    continue
+                }
+                if states[i].flight < 0 {
+                    let fd = try_flight(cfg, c.key)?
+                    if fd == -2 { wait_for(mut states[i], p.steps[i], c, "flight"); continue }
+                    states[i].flight = fd
+                    if local_hit(cfg, c)? is .Some { value } {
+                        built[i] = accept_hit(cfg, p.steps[i], c, value, true, waited(states[i]))?
+                        close_step(mut states[i])
+                        changed = true
+                        continue
+                    }
+                }
+                if !states[i].fetched {
+                    states[i].fetched = true
+                    if download_hit(cfg, sites, c)? is .Some { value } {
+                        built[i] = accept_hit(cfg, s, c, value, true, waited(states[i]))?
+                        close_step(mut states[i])
+                        changed = true
+                        continue
+                    }
+                }
+                if cfg.options.prefer_peer || foreign {
+                    if choose_site(cfg, sites, c, active, states[i].tried) is .Some { value: j } {
+                        states[i].tried.push(j)
+                        changed = true
+                        let result = try { submit_remote(cfg, i, j, sites[j], s, c, built, mut jobs)? } catch {
+                            Problem { kind: .Io, message, .. } => { notice(.Miss, sites[j].peer.name, message); continue },
+                            other => fail other,
+                        }
+                        if result is .Some { value } {
+                            built[i] = value.clone()
+                            close_step(mut states[i])
+                        } else {
+                            states[i].remote = true
+                            active[j] += 1
+                        }
+                        continue
+                    }
+                }
+                if foreign {
+                    if jobs.len() > 0 { continue }
+                    let kind: Fault = if cfg.options.offline { .Offline } else { .NotFound }
+                    fail fault(kind, "${s.action.name}: no available ${s.action.runsOn} builder", "check peer capacity, fingerprint, privacy and network permissions")
+                }
+                if queued >= free {
+                    casket.close_fd(states[i].flight)
+                    states[i].flight = -1
+                    continue
+                }
+                native.push(i)
+                if states[i].waiting != "store" { queued += 1 }
             }
-            keys.push(plan.key.clone())
-            ready.push(i)
-            if ready.len() == cfg.options.cores { break }
         }
-        if ready.len() == 0 {
-            if changed { continue }
-            break
+        // Divide the caller's remaining budget across the ready local steps.
+        // A lone action may take the whole budget, a partial grant never waits.
+        for at in 0..native.len() {
+            if free == 0 { break }
+            let i = native[at]
+            let left = native.len() - at
+            let want = (free + left - 1) / left
+            if plans[i] is .Some { value: c } {
+                let result = try {
+                    provide { std.mem.Arena } { start_local(cfg, p.steps[i], c, built, want, mut states[i])? }
+                } catch {
+                    err => {
+                        let issue = err.clone()
+                        issue.step = step_label(p.steps[i])
+                        fail issue
+                    },
+                }
+                if result is .Some { value } {
+                    built[i] = value.clone()
+                    close_step(mut states[i])
+                    changed = true
+                } else if states[i].worker >= 0 {
+                    free -= states[i].grant.slots.len()
+                    changed = true
+                }
+            }
         }
-        let native = dispatch_batch(cfg, local, p, plans, ready, mut sites, mut built)?
-        local_batch(cfg, p, plans, native, mut built)?
+        if !changed { std.sys.Clock.sleep(std.time.millis(3)) }
     }
     built
 }

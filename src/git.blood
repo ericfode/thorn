@@ -9,6 +9,12 @@ priv fn mirror(cfg: Config, repo: str) -> str {
     repo.clone()
 }
 
+// id is the same hash used for the bare repository and its export index.
+// Repositories can share an exported tree, so its lock follows the repo lock.
+priv fn git_repo_lock(cfg: Config, id: str) -> i32 needs { Machine } fails { Problem } {
+    step_lock("${cfg.home}/locks/git-repo-$id")?
+}
+
 priv fn git_module(cfg: Config, file: str, address: str, kind_name: str, force: bool) -> str needs { Machine } fails { Problem } {
     let fields = address.split("@")
     if fields.len() > 2 || address.contains("..") || address.contains("\\") || address.contains("\n") { fail problem("invalid git address") }
@@ -57,6 +63,8 @@ priv fn git_module(cfg: Config, file: str, address: str, kind_name: str, force: 
     let tmp = "${cfg.tmp}/git-${casket.Native.random()}"
     let id = sha(repo)
     let db = "$base/$id.git"
+    let repo_fd = git_repo_lock(cfg, id)?
+    defer { casket.close_fd(repo_fd) }
     let private = cfg.options.github_repo
     let scoped = kind_name == "delegate" && private != "" && repo == "https://github.com/$private" && commit_id(ref)
     // The commit-to-tree index only saves an export. It is a cache, never a trust anchor:
@@ -64,11 +72,14 @@ priv fn git_module(cfg: Config, file: str, address: str, kind_name: str, force: 
     let index = "$base/$id-$ref.tree"
     if cfg.pins is .Read && !refresh && !scoped && commit_id(ref) && exists(index)? {
         let tree = read(index)?
-        if valid_hash(tree) && dir("$base/$tree")? {
-            if want != "" && want != tree { fail problem("tree mismatch for $address") }
-            if digest("$base/$tree")? == tree { return git_entry("$base/$tree", entry, address, source)? }
-            notice(.Warning, address, "exporting again: damaged module tree $tree")
-            discard(cfg, "$base/$tree")?
+        if valid_hash(tree) {
+            let fd = store_lock("${cfg.home}/locks/git-tree-$tree", true)?
+            defer { casket.close_fd(fd) }
+            if dir("$base/$tree")? {
+                if want != "" && want != tree { fail problem("tree mismatch for $address") }
+                if digest("$base/$tree")? == tree { return git_entry("$base/$tree", entry, address, source)? }
+                notice(.Warning, address, "exporting again: damaged module tree $tree")
+            }
         }
     }
     let got = if scoped {
@@ -89,7 +100,9 @@ priv fn git_module(cfg: Config, file: str, address: str, kind_name: str, force: 
     let tree = digest(tmp)?
     if want != "" && want != tree { fail problem("tree mismatch for $address") }
     let root = "$base/$tree"
-    if exists(root)? && digest(root)? != tree {
+    let tree_fd = step_lock("${cfg.home}/locks/git-tree-$tree")?
+    defer { casket.close_fd(tree_fd) }
+    if exists(root)? && (!dir(root)? || digest(root)? != tree) {
         notice(.Warning, address, "replacing damaged module tree $tree")
         discard(cfg, root)?
     }
@@ -104,11 +117,7 @@ priv fn git_module(cfg: Config, file: str, address: str, kind_name: str, force: 
     git_entry(root, entry, address, source)?
 }
 
-// Git shares bare repositories and a tree cache. Release this lock before
-// building so only the export is serialized.
 priv fn build_git(cfg: Config, file: str, address: str) -> str needs { Machine } fails { Problem } {
-    let fd = step_lock("${cfg.tmp}/git.lock")?
-    defer { casket.close_fd(fd) }
     git_module(cfg, file, address, "source", false)?
 }
 

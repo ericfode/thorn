@@ -20,16 +20,23 @@ priv fn fetch_differs(s: Step, pinned: str, hint: str) -> Problem {
 /// A build checks the project's pin, or else the first output this machine
 /// fetched for the key. Locking records pins in the calling process instead.
 priv fn check_fetch(cfg: Config, s: Step, key: str, sum: str) needs { Machine } fails { Problem } {
-    if !(cfg.pins is .Read) { return }
-    if cfg.locked && !cfg.transient {
+    let writing = !(cfg.pins is .Read)
+    // Even a lock writer must reject a changed, non-refreshed pin before
+    // publication. Only lock_fetches mutates the coordinator's next lock.
+    if cfg.pins is .Update && (cfg.only == "" || cfg.only == s.action.name || cfg.only == step_label(s)) { return }
+    if cfg.locked && (!cfg.transient || writing) {
         let pinned = string(field(field(json("${cfg.tmp}/lock")?, "fetches"), key))
         if pinned != "" {
             if pinned != sum { fail fetch_differs(s, "thorn.lock", "run thorn update --only ${s.action.name} to accept the new output") }
             return
         }
-        notice(.Warning, s.action.name, "fetch output is not pinned in thorn.lock; run thorn lock")
+        if !writing { notice(.Warning, s.action.name, "fetch output is not pinned in thorn.lock; run thorn lock") }
     }
-    let path = "${cfg.home}/sources/fetch-${sha(key)}.pin"
+    if writing { return }
+    let hash = sha(key)
+    let fd = step_lock("${cfg.home}/locks/fetch-pin-$hash")?
+    defer { casket.close_fd(fd) }
+    let path = "${cfg.home}/sources/fetch-$hash.pin"
     if exists(path)? {
         if read(path)?.trim() != sum { fail fetch_differs(s, "the first fetch on this machine", "remove $path to accept the new output") }
         return

@@ -21,21 +21,87 @@ priv fn assemble(a: Action, refs: Vec<str>, result: str) needs { Machine } fails
     }
 }
 
-// A caller supplies only already resolved slots and a staged source snapshot.
-// Both native scheduling and THP1 execute this primitive under a record lock.
-priv fn execute_action(cfg: Config, s: Step, identity: Identity, refs: Vec<str>, work: str) -> str needs { Machine } fails { Problem } {
+// The parent owns all locks, credentials, networking and publication. The
+// worker receives only an immutable action and already resolved local paths.
+@derive(std.Json)
+priv struct WorkOrder {
+    identity: Identity
+    refs: Vec<str>
+    home: str
+    root: str
+    source: str
+    cores: u64
+}
+
+priv fn prepare_inputs(cfg: Config, s: Step) needs { Machine } fails { Problem } {
+    let a = s.action
+    if a.network != "" && cfg.options.offline {
+        fail fault(.Offline, "offline: ${step_label(s)} fetches from the network", "unset THORN_OFFLINE to allow downloads")
+    }
+    for ar in raw_inputs(a) { let _ = fetch(cfg, ar.url, ar.sha256)? }
+}
+
+priv fn action_phase(a: Action) -> Phase {
+    if a.archives.len() > 0 { .Unpack } else if a.files.len() > 0 { .Compose } else { .Build }
+}
+
+priv fn start_action(cfg: Config, identity: Identity, refs: Vec<str>, work: str, source: str, cores: u64)
+    -> i32 needs { Machine } fails { Problem } {
+    let exe = if cfg.options.helper != "" { cfg.options.helper.clone() }
+        else { Sys.self_path() ?? fail problem("missing sandbox helper path") }
+    mkdir(work)?
+    let request = WorkOrder {
+        identity: identity.clone(), refs: refs.clone(), home: cfg.home.clone(),
+        root: cfg.root.clone(), source: source.clone(), cores,
+    }
+    write_scratch("$work/order", std.json.encode(request))?
+    let handle = Sys.worker(c(exe)?, c(work)?)
+    ok(handle)?
+    handle
+}
+
+// The completion marker is written last. Even a host that reaps SIGCHLD
+// itself can distinguish a successful worker from a crash.
+priv fn worker_main(work: str) -> u8 needs { Machine } {
+    try {
+        let order = std.json.decode<WorkOrder>(read("$work/order")?) ?? fail problem("invalid work order")
+        let sum = execute_action(order, work)?
+        write_scratch("$work/complete", sum)?
+        0u8
+    } catch {
+        err => {
+            try { write_scratch("$work/failed", std.json.encode(err))? } catch { _ => return 1u8 }
+            0u8
+        },
+    }
+}
+
+priv fn action_result(work: str, s: Step) -> str needs { Machine } fails { Problem } {
+    if exists("$work/failed")? {
+        let issue = std.json.decode<Problem>(read("$work/failed")?) ?? fail problem("invalid worker error")
+        issue.step = step_label(s)
+        fail issue
+    }
+    let sum = read("$work/complete")?
+    if !valid_hash(sum) || sum != read("$work/record/digest")?.trim() { fail problem("invalid worker result") }
+    sum
+}
+
+priv fn execute_action(order: WorkOrder, work: str) -> str needs { Machine } fails { Problem } {
+    let identity = order.identity
+    let refs = order.refs
     let a = identity.action
-    if a.runsOn != host_platform()? { fail problem("${a.name}: no ${a.runsOn} builder available") }
+    let cfg = Config {
+        home: order.home.clone(), root: order.root.clone(), tmp: work.clone(), platform: host_platform()?,
+        registry: "", options: Options { home: order.home.clone(), cores: order.cores, offline: true },
+    }
+    if a.runsOn != cfg.platform { fail problem("${a.name}: no ${a.runsOn} builder available") }
     let src = a.source
     let id = identity_id(identity)
-    let key = id[0..64]
-    let dest = "${cfg.home}/store/$id"
-    if a.archives.len() > 0 { step_event(.Unpack, s, "", 0, 0) }
-    else if a.files.len() > 0 { step_event(.Compose, s, "", 0, 0) }
     let result = "$work/result"
     if a.files.len() != 0 { assemble(a, refs, result)? }
     else if a.archives.len() != 0 {
-        for ar in a.archives { unpack(fetch(cfg, ar.url, ar.sha256)?, "$result/out", archive_layout(ar.prefix))? }
+        for ar in a.archives { unpack("${cfg.home}/sources/${ar.sha256}", "$result/out", archive_layout(ar.prefix))? }
         for link in a.links {
             let dst = "$result/out/${link.name}"
             // Archive members can be links. Never follow one while adding
@@ -60,14 +126,14 @@ priv fn execute_action(cfg: Config, s: Step, identity: Identity, refs: Vec<str>,
             }
         }
     } else {
-        if a.network != "" && cfg.options.offline {
-            fail fault(.Offline, "offline: ${step_label(s)} fetches from the network", "unset THORN_OFFLINE to allow downloads")
+        let source = order.source.clone()
+        if source == "" {
+            source = "$work/src"
+            mkdir(source)?
+            if src.url != "" { stage_source("${cfg.home}/sources/${src.sha256}", src, source)? }
         }
-        mkdir("$work/src")?
-        if src.url != "" { stage_source(cfg, src, "$work/src")? }
-        let action = job(cfg, a, work, refs, "${store_prefix()}/$key-${a.name}/files", "$work/src")?
-        step_event(.Build, s, "", 0, 0)
-        sandbox(cfg, action, work)?
+        let action = job(cfg, a, work, refs, "${store_prefix()}/$id/files", source)?
+        sandbox(action, work)?
         for slot in a.outputs { move_scratch("$result/output_$slot", "$result/$slot")? }
         wire_libraries(a, refs, result)?
         audit_libraries(a, refs, result)?
@@ -98,24 +164,16 @@ priv fn execute_action(cfg: Config, s: Step, identity: Identity, refs: Vec<str>,
     mkdir(record)?
     move_scratch(result, "$record/files")?
     write("$record/identity.json", std.json.encode(identity))?
-    let sum = materialize(record, "${cfg.home}/store", a.outputs, leaf(dest), identity)?
-    publish(record, dest)?
-    sum
+    materialize(record, "${cfg.home}/store", a.outputs, id, identity)?
 }
 
-priv fn build_step(cfg: Config, s: Step, c: Candidate, built: Vec<Built>) -> Built needs { Machine } fails { Problem } {
-    let fd = step_lock("${cfg.tmp}/store-${c.key}")?
-    defer { casket.close_fd(fd) }
-    let dest = "${cfg.home}/store/${c.id}"
-    if exists(dest)? { return finish_step(cfg, s, c, verify(dest)?, true)? }
+priv fn local_refs(s: Step, built: Vec<Built>) -> Vec<str> needs { Machine } fails { Problem } {
     let refs: Vec<str> = []
     for input in s.inputs {
         let path = parent(parent(reference(built[input.step], input.slot)?))
         refs.push("${canonical(path)?}/${input.slot}")
     }
-    mkdir(c.work)?
-    let sum = execute_action(cfg, s, c.identity, refs, c.work)?
-    finish_step(cfg, s, c, sum, false)?
+    refs
 }
 
 priv fn root_paths(build: Build) -> Vec<str> {

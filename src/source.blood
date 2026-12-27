@@ -3,8 +3,19 @@ namespace thorn;
 priv fn download(cfg: Config, url: str, path: str) needs { Machine } fails { Problem } {
     if !url.starts_with("https://") { fail problem("expected HTTPS: $url") }
     if cfg.options.offline { fail fault(.Offline, "offline: missing $url", "unset THORN_OFFLINE to allow downloads") }
+    ensure_runtime(cfg)?
     notify(.Download, leaf(url))
     ok(Sys.download(c(url)?, c(path)?, c("${cfg.root}/ca.pem")?, 4294967296, 3600, 1, 3))?
+}
+
+// Both known-checksum fetches and first-use pins may produce this blob.
+// The caller holds source-<sum>. Only a successful hash can prove damage.
+priv fn have_blob(cfg: Config, url: str, blob: str, sum: str) -> bool needs { Machine } fails { Problem } {
+    if !exists(blob)? { return false }
+    if file_hash(blob)? == sum { return true }
+    notice(.Warning, leaf(url), "downloading again: corrupt source $sum")
+    discard(cfg, blob)?
+    false
 }
 
 priv fn fetch(cfg: Config, url: str, sum: str) -> str needs { Machine } fails { Problem } {
@@ -12,11 +23,7 @@ priv fn fetch(cfg: Config, url: str, sum: str) -> str needs { Machine } fails { 
     let blob = "${cfg.home}/sources/$sum"
     let fd = step_lock("${cfg.home}/locks/source-$sum")?
     defer { casket.close_fd(fd) }
-    if exists(blob)? && file_hash(blob)? != sum {
-        notice(.Warning, leaf(url), "downloading again: corrupt source $sum")
-        discard(cfg, blob)?
-    }
-    if !exists(blob)? {
+    if !have_blob(cfg, url, blob, sum)? {
         if cfg.options.offline { fail fault(.Offline, "offline: missing $url", "unset THORN_OFFLINE to allow downloads") }
         let part = "${cfg.tmp}/part-$sum"
         if !private_asset(cfg, url, part)? { download(cfg, url, part)? }
@@ -31,11 +38,14 @@ priv fn source_pin(cfg: Config, url: str, checksums: str) -> str needs { Machine
     if pin != "" { return pin }
     if cfg.locked && !cfg.transient && cfg.pins is .Read { fail fault(.Unlocked, "unlocked archive $url for ${cfg.platform}", "run thorn lock") }
     let parts: Vec<str> = [url.clone(), checksums.clone()]
-    let cache = "${cfg.home}/sources/${sha(std.json.encode(parts))}.pin"
+    let key = sha(std.json.encode(parts))
+    let fd = step_lock("${cfg.home}/locks/source-pin-$key")?
+    defer { casket.close_fd(fd) }
+    let cache = "${cfg.home}/sources/$key.pin"
     let sum = ""
     if exists(cache)? { sum = read(cache)?.trim() }
     else {
-        let tmp = "${cfg.tmp}/source"
+        let tmp = "${cfg.tmp}/source-$key"
         if checksums != "" {
             if !private_asset(cfg, checksums, tmp)? { download(cfg, checksums, tmp)? }
             let file = leaf(url)
@@ -50,7 +60,10 @@ priv fn source_pin(cfg: Config, url: str, checksums: str) -> str needs { Machine
         } else {
             if !private_asset(cfg, url, tmp)? { download(cfg, url, tmp)? }
             sum = file_hash(tmp)?
-            publish(tmp, "${cfg.home}/sources/$sum")?
+            let blob = "${cfg.home}/sources/$sum"
+            let lock = step_lock("${cfg.home}/locks/source-$sum")?
+            defer { casket.close_fd(lock) }
+            if !have_blob(cfg, url, blob, sum)? { publish(tmp, blob)? }
         }
         write(cache, sum)?
     }
@@ -58,8 +71,7 @@ priv fn source_pin(cfg: Config, url: str, checksums: str) -> str needs { Machine
     sum
 }
 
-priv fn stage_source(cfg: Config, src: Source, dest: str) needs { Machine } fails { Problem } {
-    let blob = fetch(cfg, src.url, src.sha256)?
+priv fn stage_source(blob: str, src: Source, dest: str) needs { Machine } fails { Problem } {
     if src.file != "" {
         copy(blob, "$dest/${src.file}")?
     } else {

@@ -44,6 +44,9 @@ priv fn owned(bin: str, base: str, cmd: str) -> bool needs { Machine } fails { P
 /// Build the replacement profile privately. Only links pointing into our profile are ours.
 /// The exchange commits all packages at once, including across version switches.
 priv fn profile(cfg: Config, edit: ProfileEdit, packages: Vec<str>, outputs: Vec<str>) -> Vec<Change> needs { Machine } fails { Problem } {
+    // The transaction starts before reading the current generation. Builds run outside it.
+    let fd = store_lock("${cfg.home}/locks/profile", false)?
+    defer { casket.close_fd(fd) }
     let base = "${cfg.home}/profile"
     let stage = "${cfg.tmp}/profile"
     let bin = cfg.options.bin

@@ -9,32 +9,6 @@ priv struct Record { id: str, blob: str, digest: str, identity: Identity, runtim
 @derive(std.Json)
 priv struct Cache { version: u64, records: Vec<Record>, roots: Vec<str> = [] }
 
-priv fn load_identity(path: str) -> Identity needs { Machine } fails { Problem } {
-    let body = read("$path/identity.json")?
-    let identity = try { std.json.decode<Identity>(body)? } catch { _ => fail problem("invalid identity: $path") }
-    validate_identity(leaf(path), identity)?
-    identity
-}
-
-priv fn verify(path: str) -> str needs { Machine } fails { Problem } {
-    if !dir(path)? { fail problem("invalid record: $path") }
-    let identity = load_identity(path)?
-    check_output_tree("$path/files", identity.action.outputs)?
-    let relocated = dir("$path/portable")?
-    if relocated { check_output_tree("$path/portable", identity.action.outputs)? }
-    let got = digest(canonical(path)?)?
-    if got != read("$path/digest")?.trim() { fail problem("cache verification failed: $path") }
-    let foreign = canonical_only(identity)?
-    if foreign != exists("$path/canonical-only")? || (foreign && (relocated || exists("$path/runtime")? || read("$path/canonical-only")? != got)) {
-        fail fault(.Integrity, "incompatible record layout: $path", "")
-    }
-    if relocated || exists("$path/runtime")? {
-        let stamp = runtime_stamp(parent(path), got, digest("$path/files")?)
-        if !dir("$path/portable")? || stamp != read("$path/runtime")? { fail problem("runtime cache verification failed: $path") }
-    }
-    got
-}
-
 // Read the runtime dependency manifest when this record format has one.
 priv fn read_references(record: str) -> Option<Vec<str>> needs { Machine } fails { Problem } {
     if !exists("$record/references")? { return .None }
@@ -74,7 +48,9 @@ priv fn store_leak(path: str, action: Action) -> str needs { Machine } fails { P
 // producer must reject host paths before its output can leave the store.
 priv fn export_record(path: str, blob_path: str) -> Record needs { Machine } fails { Problem } {
     let id = leaf(path)
-    let sum = verify(path)?
+    let fd = record_lock(path, true)?
+    defer { casket.close_fd(fd) }
+    let sum = verify_locked(path)?
     let identity = load_identity(path)?
     let base = canonical(path)?
     let leak = store_leak(path, identity.action)?
@@ -84,33 +60,53 @@ priv fn export_record(path: str, blob_path: str) -> Record needs { Machine } fai
     Record { id, blob, digest: sum, identity, runtime }
 }
 
-priv fn add_record(mut cache: Cache, dir: str, path: str) needs { Machine } fails { Problem } {
+// The pack may be shared by several homes. Every producer uses fresh
+// staging files in that directory and publishes only under the content hash.
+// A concurrent winner must have the same bytes, including on platforms where
+// rename fails if the destination already exists.
+priv fn publish_cache_file(gate: str, stage: str, dest: str, sum: str) needs { Machine } fails { Problem } {
+    let fd = step_lock(gate)?
+    defer { casket.close_fd(fd) }
+    if !exists(dest)? {
+        try { publish(stage, dest)?; return } catch { err => if !exists(dest)? { fail err } }
+    }
+    if kind(dest)? != std.sys.FileKind.File || file_hash(dest)? != sum {
+        fail fault(.Integrity, "conflicting cache file: $dest", "")
+    }
+}
+
+priv fn add_record(mut cache: Cache, dir: str, gate: str, path: str) needs { Machine } fails { Problem } {
     let id = leaf(path)
     for r in cache.records {
         if r.id == id { return }
     }
-    let identity = load_identity(path)?
-    for d in identity.inputs { add_record(mut cache, dir, "${parent(path)}/${d.id}")? }
-    let stage = "$dir/.pack-${casket.Native.random()}"
+    let stage = "$dir/.pack-${casket.Native.random()}-${casket.Native.random()}"
     defer { if exists(stage) ?? false { clean(stage) } }
-    notify(.Pack, id[65..id.len])
+    // Export captures the identity and canonical tree together. Drop its
+    // reader lock before taking any dependency or destination lock.
     let item = export_record(path, stage)?
-    publish(stage, "$dir/${item.blob}.tar.zst")?
+    for d in item.identity.inputs { add_record(mut cache, dir, gate, "${parent(path)}/${d.id}")? }
+    notify(.Pack, id[65..id.len])
+    publish_cache_file(gate, stage, "$dir/${item.blob}.tar.zst", item.blob)?
     cache.records.push(item)
 }
 
-priv fn pack_records(dir: str, outputs: Vec<str>) -> CacheResult needs { Machine } fails { Problem } {
+priv fn pack_records(cfg: Config, dir: str, outputs: Vec<str>) -> CacheResult needs { Machine } fails { Problem } {
     mkdir(dir)?
+    let gate = "${cfg.home}/locks/pack-${sha(absolute(dir)?)}"
     let cache = Cache { version: 3, records: [], roots: [] }
     for path in outputs {
         let record = parent(parent(path))
         let id = leaf(record)
         if !cache.roots.contains(id) { cache.roots.push(id.clone()) }
-        add_record(mut cache, dir, record)?
+        add_record(mut cache, dir, gate, record)?
     }
     let body = std.json.encode(cache)
     let sum = sha(body)
-    write("$dir/$sum.json", body)?
+    let stage = "$dir/.pack-${casket.Native.random()}-${casket.Native.random()}"
+    defer { if exists(stage) ?? false { clean(stage) } }
+    write_scratch(stage, body)?
+    publish_cache_file(gate, stage, "$dir/$sum.json", sum)?
     CacheResult { digest: sum, total: cache.records.len(), added: cache.records.len() }
 }
 
@@ -119,6 +115,7 @@ priv fn cache_file(cfg: Config, dir: str, hash: str, ext: str) -> str needs { Ma
     let path = "$dir/$hash.$ext"
     if dir.starts_with("https://") {
         if cfg.options.offline { fail fault(.Offline, "offline: missing $path", "unset THORN_OFFLINE to allow downloads") }
+        ensure_runtime(cfg)?
         ok(Sys.download(c(path)?, c("${cfg.tmp}/download")?, c("${cfg.root}/ca.pem")?, 4294967296, 3600, 1, 3))?
         path = "${cfg.tmp}/download"
     }
@@ -177,26 +174,18 @@ priv fn restore_records(cfg: Config, dir: str, hash: str) -> CacheResult needs {
         let id = item.id
         if !selected.contains(id) { continue }
         let path = "${cfg.home}/store/$id"
-        if exists(path)? {
-            let sum = try { verify(path)? } catch {
-                Problem { message, .. } => {
-                    notice(.Warning, id[65..id.len], "replacing: $message")
-                    discard(cfg, path)?
-                    ""
-                },
-            }
-            if sum != "" && sum != item.digest { fail problem("conflicting cache record: $id") }
-            if sum != "" {
-                if cache.roots.len() != 0 { check_runtime(item, canonical_references(path, item.identity, id)?)? }
-                continue
-            }
+        let sum = probe_record(cfg, id, "replacing")?
+        if sum != "" {
+            if sum != item.digest { fail fault(.Integrity, "conflicting cache record: $id", "") }
+            if cache.roots.len() != 0 { check_runtime(item, canonical_references(path, item.identity, id)?)? }
+            continue
         }
         notify(.Restore, id[65..id.len])
         let blob = cache_file(cfg, dir, item.blob, "tar.zst")?
-        let record = "${cfg.tmp}/new"
+        let record = "${cfg.tmp}/restore-$id"
         import_record(record, path, blob, item.identity, item.digest)?
         if cache.roots.len() != 0 { check_runtime(item, read_references(record)? ?? fail problem("missing runtime manifest: $id"))? }
-        publish(record, path)?
+        if !publish_record(cfg, id, record, item.digest)? { continue }
         count += 1
         notify(.Restored, id)
     }
@@ -212,6 +201,7 @@ priv fn fetch_global(cfg: Config, dest: str, key: str, identity: Identity) -> st
     if exists("$work/miss")? { return "" }
     if !exists(record)? {
         mkdir(work)?
+        ensure_runtime(cfg)?
         let found = try {
             ok(Sys.download(c("${cfg.cache_origin}/$key.meta")?, c("$work/cache.meta")?, c("${cfg.root}/ca.pem")?, 256, 5, 0, 1))?
             true

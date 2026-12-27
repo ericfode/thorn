@@ -287,10 +287,10 @@ priv fn stdio_reply(rid: u64, kind: str, body: str, blob: str) needs { Machine }
     }
 }
 
-// Match the sandbox signal policy while a transport owns child processes.
+// Guard the calling thread while the scheduler owns local or peer children.
 priv fn guard_peer_signals(opts: Options) -> std.sys.SigSet needs { Machine } fails { Problem } {
     let prior = std.sys.SigSet { words: [0; 16] }
-    if opts.peers.len() > 0 && !opts.offline && opts.cancel_on_signal && !windows_host() {
+    if opts.cancel_on_signal && !windows_host() {
         let guard = std.sys.SigSet { words: [0; 16] }
         guard.words[0] = std.sys.BATCH_GUARD_BITS
         if std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut guard, mut prior) != 0 { fail problem("cannot guard peer signals") }
@@ -299,7 +299,7 @@ priv fn guard_peer_signals(opts: Options) -> std.sys.SigSet needs { Machine } fa
 }
 
 priv fn unguard_peer_signals(opts: Options, mut prior: std.sys.SigSet) needs { Machine } {
-    if opts.peers.len() > 0 && !opts.offline && opts.cancel_on_signal && !windows_host() {
+    if opts.cancel_on_signal && !windows_host() {
         let ignored = std.sys.SigSet { words: [0; 16] }
         let _ = std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut prior, mut ignored)
     }

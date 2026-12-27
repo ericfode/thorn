@@ -6,6 +6,7 @@ pub struct Launch {
     build: Build
     directories: Vec<str>
     command: str
+    priv leases: Leases = Leases { fds: [] }
 }
 
 priv fn check_run_target(target: Target) needs { std.sys.Env } fails { Problem } {
@@ -28,19 +29,27 @@ priv fn check_activation(action: Action, host: str) fails { Problem } {
 }
 
 // Also used for history and warm launches, where there is no resolved plan.
-priv fn check_active_output(home: str, out: str) needs { Machine } fails { Problem } {
+priv fn active_action(home: str, out: str) -> Action needs { Machine } fails { Problem } {
     let record = parent(parent(out))
     let id = leaf(record)
     let slot = leaf(out)
     if !store_id(id) || !word(slot) || out != "$home/store/$id/files/$slot" {
         fail problem("invalid store output: $out")
     }
+    if !dir(record)? { fail problem("missing store record: $record") }
+    let fd = record_lock(record, true)?
+    defer { casket.close_fd(fd) }
     let action = load_identity(record)?.action
     check_activation(action, host_platform()?)?
     if exists("$record/canonical-only")? {
         fail fault(.Usage, "cannot run canonical-only record: ${action.name}", "use thorn pack to export this build to a compatible host")
     }
     if !action.outputs.contains(slot) || !dir(out)? { fail problem("missing output $slot in $record") }
+    action
+}
+
+priv fn check_active_output(home: str, out: str) needs { Machine } fails { Problem } {
+    let _ = active_action(home, out)?
 }
 
 priv fn build_for_activation(r: Resolution) -> Build needs { Machine } fails { Problem } {
@@ -54,204 +63,134 @@ priv fn build_for_activation(r: Resolution) -> Build needs { Machine } fails { P
     build
 }
 
+// The cache remembers resolution results. Reconstruct the command, PATH and
+// runtime closure from verified records, never from saved executable stamps.
 @derive(std.Json)
-priv struct LaunchCache {
-    version: u64
-    command: str
-    executable: str
-    stamp: str
-    directories: Vec<str>
-    records: Vec<str>
-    build: Build
+priv struct LaunchCache { key: str, roots: Vec<Output> }
+
+priv fn launch_key(cfg: Config, target: Target, command: str, lock: ProjectLock) -> str needs { Machine } fails { Problem } {
+    let reg = cfg.registry
+    if !exists("$reg/.revision")? { return "" }
+    let revision = read("$reg/.revision")?.trim()
+    if !commit_id(revision) { return "" }
+    let registry = if cfg.options.registry != "" { "local:$reg:$revision" }
+        else if reg == "${cfg.root}/registry" { "embedded:$revision" }
+        else { "stored:$revision:${read("${cfg.home}/registry/sha256")?}" }
+    let builder = local_builder(cfg)?
+    let parts: Vec<str> = [
+        "thorn-launch-v3", registry, cfg.platform.clone(), std.json.encode(target.packages), command.clone(),
+        if lock.present { sha(lock.body) } else { "" }, leaf(cfg.root), builder.shell.clone(), builder.toolchain.clone(),
+        cfg.options.registry_url.clone(), cfg.options.github_repo.clone(),
+    ]
+    for mirror in cfg.options.mirrors {
+        parts.push(mirror.prefix.clone())
+        parts.push(mirror.replacement.clone())
+    }
+    sha(std.json.encode(parts))
 }
 
-/// Identify the selected registry snapshot by revision, without digesting
-/// the whole tree on every warm launch.
-priv fn launch_registry(home: str, root: str, opts: Options) -> Option<str> needs { Machine } {
-    if opts.registry != "" {
-        let reg = opts.registry
-        if !(exists("$reg/.revision") ?? false) { return .None }
-        let rev = try { read("$reg/.revision")?.trim() } catch { _ => return .None }
-        if !commit_id(rev) { return .None }
-        return .Some { value: "local:$reg:$rev" }
-    }
-    let base = "$home/registry"
-    let embedded = "$root/registry"
-    let has_base = try { exists(base)? } catch { _ => return .None }
-    if !has_base {
-        if !(exists("$embedded/.revision") ?? false) { return .None }
-        let rev = try { read("$embedded/.revision")?.trim() } catch { _ => return .None }
-        if !commit_id(rev) { return .None }
-        return .Some { value: "embedded:$rev" }
-    }
-    let tree = "$base/tree"
-    let has_embedded_rev = try { exists("$embedded/.revision")? } catch { _ => return .None }
-    let embedded_rev = if has_embedded_rev {
-        try { read("$embedded/.revision")?.trim() } catch { _ => "" }
-    } else { "" }
-    let embedded_time = try { revision_time("$embedded/.revision-time")? } catch { _ => 0 }
-    let has_stored_rev = try { exists("$tree/.revision")? } catch { _ => return .None }
-    let stored_rev = if has_stored_rev {
-        try { read("$tree/.revision")?.trim() } catch { _ => "" }
-    } else { "" }
-    if commit_id(embedded_rev) && embedded_rev != stored_rev && embedded_time > 0 {
-        let recorded = try { revision_time("$tree/.revision-time")? } catch { _ => 0 }
-        if recorded == 0 { return .None }
-        if embedded_time > recorded { return .Some { value: "embedded:$embedded_rev" } }
-    }
-    if !commit_id(stored_rev) || !(exists("$base/sha256") ?? false) { return .None }
-    let hash = try { read("$base/sha256")?.trim() } catch { _ => return .None }
-    if !valid_hash(hash) { return .None }
-    .Some { value: "stored:$stored_rev" }
-}
-
-priv fn launch_key(engine: Engine, target: Target, program: str, home: str) -> Option<str> needs { Machine } {
-    let opts = engine.options
-    // The launch cache has no authenticated peer fingerprint.
-    if opts.peers.len() != 0 { return .None }
-    if target.packages.len() == 0 || target.recipe != "" || target.platform != "" { return .None }
-    let assets = Sys.assets() ?? ""
-    let root = "$home/runtime/$assets"
-    let registry = launch_registry(home, root, opts.clone()) ?? { return .None }
-    let platform = try { host_platform()? } catch { _ => return .None }
-    let directory = try { absolute(target.directory)? } catch { _ => return .None }
-    let lock = "$directory/thorn.lock"
-    let has_lock = try { exists(lock)? } catch { _ => return .None }
-    let lock_sum = if has_lock {
-        let body = try { read(lock)? } catch { _ => return .None }
-        sha(body)
-    } else { "" }
-    let mirror_key = ""
-    for mirror in opts.mirrors {
-        mirror_key = "$mirror_key${std.json.encode(mirror.prefix)}:${std.json.encode(mirror.replacement)};"
-    }
-    let request = std.text.join(target.packages, "\n")
-    let key = sha("thorn-launch-v2\n$registry\n$platform\n$request\n$program\n$lock_sum\n$assets\n${opts.github_repo}\n$mirror_key")
-    .Some { value: key }
-}
-
-priv fn launch_stamp(path: str) -> Option<str> needs { Machine } {
-    let st = try { std.sys.Fs.stat(path)? } catch { _ => return .None }
-    if st.kind != std.sys.FileKind.File { return .None }
-    .Some { value: "${st.len}:${st.modified.ns}:${st.mode}" }
-}
-
-priv fn launch_executable(dirs: Vec<str>, command: str) -> Option<str> needs { Machine } {
-    if command == "" || command.contains("/") || (std.os.target_os() == 2u8 && command.contains("\\")) { return .None }
-    for dir in dirs {
-        let file = "$dir/$command"
-        let path = try { c(file)? } catch { _ => continue }
-        if Sys.executable(path) != 0 { return .Some { value: file } }
-        if std.os.target_os() == 2u8 {
-            for suffix in [".exe", ".com", ".cmd", ".bat"] {
-                let with_ext = "$dir/${command}$suffix"
-                let ext = try { c(with_ext)? } catch { _ => continue }
-                if Sys.executable(ext) != 0 { return .Some { value: with_ext } }
-            }
+// Each successful verification pins an immutable generation for the rest of
+// the session. Release its record lock before walking the next dependency.
+priv fn activation_closure(home: str, roots: Vec<str>, rehash: bool) -> Vec<str> needs { Machine } fails { Problem } {
+    let ids = roots.clone()
+    let i: u64 = 0
+    while i < ids.len() {
+        let id = ids[i].clone()
+        i += 1
+        let record = "$home/store/$id"
+        if !store_id(id) || !dir(record)? { fail problem("missing launch record: $id") }
+        let fd = record_lock(record, true)?
+        defer { casket.close_fd(fd) }
+        if rehash { let _ = verify_locked(record)? }
+        let identity = load_identity(record)?
+        for dep in canonical_references(record, identity, id)? {
+            if !ids.contains(dep) { ids.push(dep.clone()) }
         }
     }
-    .None
+    ids
 }
 
-priv fn launch_records(home: str, id: str, mut out: Vec<str>) needs { Machine } {
-    if out.contains(id) { return }
-    out.push(id.clone())
-    let path = "$home/store/$id/references"
-    if !(exists(path) ?? false) { return }
-    let body = try { read(path)? } catch { _ => return }
-    let refs = try { std.json.decode<Vec<str>>(body)? } catch { _ => return }
-    for dep in refs { launch_records(home, dep, mut out) }
-}
-
-priv fn read_launch(home: str, key: str) -> Option<LaunchCache> needs { Machine } fails { Problem } {
+priv fn read_launch(home: str, key: str) -> Option<Build> needs { Machine } fails { Problem } {
+    let fd = store_lock("$home/locks/launch-$key", true)?
+    defer { casket.close_fd(fd) }
     let file = "$home/launch/$key.json"
-    if !(exists(file) ?? false) { return .None }
-    let body = try { read(file)? } catch { _ => return .None }
-    let entry = try { std.json.decode<LaunchCache>(body)? } catch { _ => return .None }
-    if entry.version != 2 || entry.command == "" || entry.build.roots.len() == 0 { return .None }
-    let dirs: Vec<str> = []
-    for root in entry.build.roots {
-        if !entry.records.contains(leaf(parent(parent(root.path)))) { return .None }
-        try { check_active_output(home, root.path)? } catch {
-            err => {
-                if err.kind is .Usage { fail err }
-                return .None
-            },
+    if !exists(file)? { return .None }
+    let body = read(file)?
+    let entry = std.json.decode<LaunchCache>(body) ?? { return .None }
+    if entry.key != key || entry.roots.len() == 0 { return .None }
+    let outputs: Vec<Output> = []
+    let roots: Vec<str> = []
+    for root in entry.roots {
+        let action = try { active_action(home, root.path)? } catch { _ => return .None }
+        if root.name != action.name || root.slot != leaf(root.path) { return .None }
+        for slot in action.outputs {
+            outputs.push(Output { name: root.name.clone(), version: root.version.clone(), slot: slot.clone(), path: "${parent(root.path)}/$slot" })
         }
-        let bin = "${root.path}/bin"
-        if !dirs.contains(bin) { dirs.push(bin) }
-    }
-    dirs.push("$home/runtime/${Sys.assets() ?? ""}/bin")
-    if dirs.len() != entry.directories.len() { return .None }
-    for i in 0..dirs.len() { if dirs[i] != entry.directories[i] { return .None } }
-    let stamp = launch_stamp(entry.executable.clone()) ?? { return .None }
-    if stamp != entry.stamp { return .None }
-    let path = launch_executable(dirs, entry.command) ?? { return .None }
-    if path != entry.executable { return .None }
-    for folder in entry.directories {
-        if !(dir(folder) ?? false) { return .None }
-    }
-    for id in entry.records {
-        if !store_id(id) || !(dir("$home/store/$id") ?? false) { return .None }
-    }
-    .Some { value: entry }
-}
-
-priv fn store_launch(path: str, body: str) needs { Machine } fails { Problem } {
-    mkdir(parent(path))?
-    write(path, body)?
-}
-
-priv fn remember_launch(home: str, key: str, build: Build, directories: Vec<str>, command: str) needs { Machine } {
-    let executable = launch_executable(directories.clone(), command.clone()) ?? { return }
-    let stamp = launch_stamp(executable.clone()) ?? { return }
-    let records: Vec<str> = []
-    for root in build.roots {
         let id = leaf(parent(parent(root.path)))
-        launch_records(home, id, mut records)
+        if !roots.contains(id) { roots.push(id) }
     }
-    if records.len() == 0 { return }
-    let cached = Build {
-        outputs: build.outputs.clone(), roots: build.roots.clone(),
-        built: 0, reused: records.len(),
-    }
-    let entry = LaunchCache {
-        version: 2, command: command.clone(), executable, stamp,
-        directories: directories.clone(), records, build: cached,
-    }
-    let body = std.json.encode(entry)
-    try { store_launch("$home/launch/$key.json", body)? } catch { _ => () }
+    // A damaged or missing member misses as a unit. The normal scheduler
+    // rechecks it under the publication lock and repairs only proven damage.
+    let records = try { activation_closure(home, roots, true)? } catch { _ => return .None }
+    .Some { value: Build { roots: entry.roots, outputs, built: 0, reused: records.len() } }
 }
 
-/// Resolve, build and prepare a run command. Named registry packages with
-/// default options check the launch cache first and skip PsychoScript,
-/// resolution scratch files, and record hashing when the cached launch is
-/// still valid.
+priv fn remember_launch(home: str, key: str, build: Build) needs { Machine } fails { Problem } {
+    let fd = step_lock("$home/locks/launch-$key")?
+    defer { casket.close_fd(fd) }
+    mkdir("$home/launch")?
+    write("$home/launch/$key.json", std.json.encode(LaunchCache { key: key.clone(), roots: build.roots.clone() }))?
+}
+
+priv enum LaunchPlan { Warm { build: Build }, Cold { key: str, resolution: Resolution } }
+
+// Pin the selected registry while linking. Read the project lock just once
+// and pass those same bytes (or absence) to key derivation and resolution.
+// Neither lock is held across scheduling or execution.
+priv fn plan_launch(config: Config, target: Target, command: str) -> LaunchPlan needs { Machine } fails { Problem } {
+    let cfg = config.clone()
+    if cfg.options.peers.len() != 0 || target.packages.len() == 0 || target.recipe != "" || target.platform != "" {
+        return .Cold { key: "", resolution: resolve(cfg, target, false)? }
+    }
+    let fd = registry_reader(cfg.home)?
+    defer { casket.close_fd(fd) }
+    ensure_runtime(cfg)?
+    cfg.registry = registry_path(cfg)?
+    let lock = capture_project_lock(cfg.home, absolute(target.directory)?)?
+    let key = launch_key(cfg, target, command, lock)?
+    if key != "" {
+        if read_launch(cfg.home, key)? is .Some { value } { return .Warm { build: value } }
+    }
+    let resolution = resolve_locked(cfg, target, false, .Some { value: lock })?
+    .Cold { key, resolution }
+}
+
+/// Resolve, build and prepare a run command. Warm named launches reuse the
+/// resolution after verifying the complete runtime closure. Keep the returned
+/// lease until the command exits, then call release().
 pub fn Engine.launch(engine: Engine, target: Target, command: str) -> Launch needs { Machine } fails { Problem } {
     check_run_target(target)?
-    let home = engine.options.home
-    let key = launch_key(engine, target, command.clone(), home)
-    if key is .Some { value } {
-        if read_launch(home, value)? is .Some { value } {
-            let entry = value
-            return Launch { build: entry.build, directories: entry.directories, command: entry.command }
-        }
-    }
     let run = begin(engine)?
     defer { finish(run) }
-    let cfg = run.cfg.clone()
-    cfg.launch = true
-    let build = build_for_activation(resolve(cfg, target.clone(), false)?)?
-    let dirs = command_dirs(build.clone())?
+    let home = run.cfg.home
+    let cache_key = ""
+    let build = match plan_launch(run.cfg, target, command)? {
+        .Warm { build } => build,
+        .Cold { key, resolution } => {
+            cache_key = key.clone()
+            build_for_activation(resolution)?
+        },
+    }
+    let dirs = command_dirs(build)?
     dirs.push("${run.cfg.root}/bin")
     let resolved = if command == "" {
         if target.packages.len() == 0 { fail usage("expected a package or -- command") }
         let env = Environment { build: build.clone(), directories: dirs.clone() }
         env.default_command(target.packages[0])?
     } else { command.clone() }
-    let saved = launch_key(engine, target, command, home)
-    if saved is .Some { value } {
-        remember_launch(home, value, build.clone(), dirs.clone(), resolved.clone())
+    if cache_key != "" {
+        try { remember_launch(home, cache_key, build)? } catch { err => notice(.Warning, "launch", err.message) }
     }
-    Launch { build, directories: dirs, command: resolved }
+    let leases = lease_outputs(home, build)?
+    Launch { build, directories: dirs, command: resolved, leases }
 }

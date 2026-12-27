@@ -1,0 +1,53 @@
+namespace thorn;
+
+// Slots are leased by the coordinator, never by a process inside the
+// sandbox. A crashed coordinator releases all of its grants in the kernel.
+priv struct Grant { slots: Vec<i32> = [], active: i32 = -1 }
+
+priv fn release_grant(grant: Grant) needs { casket.Native } {
+    for fd in grant.slots { casket.close_fd(fd) }
+    if grant.active >= 0 { casket.close_fd(grant.active) }
+}
+
+priv fn local_capacity(opts: Options) -> u64 needs { Sys } {
+    let host = Sys.host_cpus()
+    if opts.local_jobs == 0 || opts.local_jobs > host { host } else { opts.local_jobs }
+}
+
+// Keep a consistent limit while any local executor is running. A caller
+// with a smaller limit waits for the old grants to drain. A default caller
+// (including an incoming server) always respects an active smaller cap.
+priv fn try_grant(cfg: Config, requested: u64) -> Grant needs { Machine } fails { Problem } {
+    if requested == 0 { return Grant {} }
+    let base = "${cfg.home}/locks/local"
+    let gate = step_lock("$base-probe")?
+    defer { casket.close_fd(gate) }
+    let cap = local_capacity(cfg.options)
+    let active = Sys.lock(c("$base-active")?, 2)
+    if active == -2 {
+        let limit = std.text.parse_u64(read("$base-limit")?) ?? fail problem("invalid active CPU limit")
+        if cap < limit { return Grant {} }
+        cap = limit
+    } else {
+        ok(active)?
+        defer { casket.close_fd(active) }
+        if !exists("$base-limit")? || read("$base-limit")? != "$cap" { write_scratch("$base-limit", "$cap")? }
+    }
+    let grant = Grant {}
+    errdefer { release_grant(grant) }
+    for i in 0..cap {
+        let fd = Sys.lock(c("$base-slot-$i")?, 2)
+        if fd == -2 { continue }
+        ok(fd)?
+        grant.slots.push(fd)
+        if grant.slots.len() == requested { break }
+    }
+    if grant.slots.len() > 0 { grant.active = store_lock("$base-active", true)? }
+    grant
+}
+
+priv fn cancelled(opts: Options) needs { Machine } fails { Problem } {
+    if std.tasks.scope_cancelled() || (opts.cancel_on_signal && casket.requested(.PendingSignals)) {
+        fail fault(.Cancelled, "build cancelled", "")
+    }
+}

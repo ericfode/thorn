@@ -1,10 +1,22 @@
 namespace thorn;
 
-// Prediction, cache lookup and execution share exactly one immutable input
-// description. In particular, never hash a live directory and upload a copy.
-priv struct Candidate { identity: Identity, key: str, id: str, work: str, shareable: bool }
+// Only the normalized digest crosses the identity boundary. Every directory,
+// including a Git export, uses the same v5 COPY policy on this host.
+priv struct Snapshot { root: str = "", sum: str = "" }
+priv struct Candidate {
+    identity: Identity
+    key: str
+    id: str
+    work: str
+    shareable: bool
+    source_root: str
+}
 
-priv fn source_snapshot(cfg: Config, module: str, src: Source, work: str) -> str needs { Machine } fails { Problem } {
+priv fn normalized_digest(path: str) -> str needs { Machine } fails { Problem } {
+    Sys.digest_source(c(path)?) ?? fail fault(.Io, Sys.error() ?? "source digest failed", "")
+}
+
+priv fn source_snapshot(cfg: Config, module: str, src: Source, mut memo: Vec<Snapshot>) -> Snapshot needs { Machine } fails { Problem } {
     let path = ""
     if src.git != "" { path = build_git(cfg, module, src.git)? }
     else if src.local == "." { path = parent(module) }
@@ -13,15 +25,47 @@ priv fn source_snapshot(cfg: Config, module: str, src: Source, work: str) -> str
         path = "${parent(module)}/${src.local[2..src.local.len]}"
         if absolute(path)? != path { fail problem("noncanonical source: $path") }
     }
-    if path == "" { return "" }
-    if !dir(path)? || work.starts_with("$path/") { fail problem("source must be a directory outside the workspace") }
-    mkdir(work)?
-    copy(path, "$work/src")?
-    digest("$work/src")?
+    if path == "" { return Snapshot {} }
+    let root = absolute(path)?
+    for item in memo { if item.root == root { return item.clone() } }
+    if !dir(root)? || cfg.tmp.starts_with("$root/") || root == "/" {
+        fail problem("source must be a directory outside the workspace")
+    }
+    let snapshot = Snapshot { root: root.clone(), sum: normalized_digest(root)? }
+    memo.push(snapshot.clone())
+    snapshot
+}
+
+// Never mount the live worktree. Casket reads this sealed tree and creates
+// a distinct, private writable work directory for every sandbox. A session
+// needs to stage (or verify an existing tree) just once per content digest.
+priv fn stage_snapshot(cfg: Config, candidate: Candidate) -> str needs { Machine } fails { Problem } {
+    let sum = candidate.identity.source
+    let path = "${cfg.home}/source-trees/$sum"
+    let checked = "${cfg.tmp}/staged-$sum"
+    if exists(checked)? { return path }
+    let fd = step_lock("${cfg.home}/locks/source-$sum")?
+    defer { casket.close_fd(fd) }
+    if exists(path)? && (!dir(path)? || names(path)?.contains(".git") || normalized_digest(path)? != sum) {
+        discard(cfg, path)?
+    }
+    if !exists(path)? {
+        let stage = "${cfg.tmp}/snapshot-$sum"
+        copy(candidate.source_root, stage)?
+        // Hash the actual copy with ordinary PACK, including its actual modes.
+        if digest(stage)? != sum {
+            fail fault(.Integrity, "source changed while staging: ${candidate.source_root}", "retry the build with a stable source tree")
+        }
+        seal(stage)?
+        publish(stage, path)?
+    }
+    write_scratch(checked, "")?
+    path
 }
 
 priv fn predict(cfg: Config, modules: Vec<str>, p: Plan, needed: Vec<bool>, local: PeerBuilder, sites: Vec<Site>)
     -> Vec<Option<Candidate>> needs { Machine } fails { Problem } {
+    let memo: Vec<Snapshot> = []
     let plans: Vec<Option<Candidate>> = []
     for i in 0..p.steps.len() {
         if !needed[i] { plans.push(.None); continue }
@@ -38,29 +82,26 @@ priv fn predict(cfg: Config, modules: Vec<str>, p: Plan, needed: Vec<bool>, loca
             inputs.push(Dependency { id: dep.id.clone(), slot: edge.slot.clone() })
         }
         let work = "${cfg.tmp}/$i"
-        let source = source_snapshot(cfg, module, a.source, work)?
+        let source = source_snapshot(cfg, module, a.source, mut memo)?
         let builder = choose_builder(cfg, local, sites, a, shareable)?
-        let identity = make_identity(a, inputs, source, builder)?
+        let identity = make_identity(a, inputs, source.sum, builder)?
         let id = identity_id(identity)
-        plans.push(.Some { value: Candidate { identity, key: id[0..64].clone(), id, work, shareable } })
+        plans.push(.Some { value: Candidate { identity, key: id[0..64].clone(), id, work, shareable, source_root: source.root } })
     }
     plans
 }
 
 priv struct Hit { path: str, sum: str }
 
-priv fn lookup(cfg: Config, sites: Vec<Site>, c: Candidate) -> Option<Hit> needs { Machine } fails { Problem } {
+priv fn local_hit(cfg: Config, c: Candidate) -> Option<Hit> needs { Machine } fails { Problem } {
+    let sum = stored_digest(cfg, c.id)?
+    if sum == "" { return .None }
+    .Some { value: Hit { path: "${cfg.home}/store/${c.id}", sum } }
+}
+
+// Only the flight owner may fetch. No store lock crosses an outgoing RPC.
+priv fn download_hit(cfg: Config, sites: Vec<Site>, c: Candidate) -> Option<Hit> needs { Machine } fails { Problem } {
     let dest = "${cfg.home}/store/${c.id}"
-    if exists(dest)? {
-        let sum = try { verify(dest)? } catch {
-            Problem { message, .. } => {
-                notice(.Warning, c.identity.action.name, "rebuilding: $message")
-                discard(cfg, dest)?
-                ""
-            },
-        }
-        if sum != "" { return .Some { value: Hit { path: dest, sum } } }
-    }
     if cfg.options.offline { return .None }
     if sites.len() != 0 {
         let sum = fetch_peer(cfg, sites, c)?
@@ -74,15 +115,13 @@ priv fn lookup(cfg: Config, sites: Vec<Site>, c: Candidate) -> Option<Hit> needs
 }
 
 // Verify network pins in the coordinator before publishing downloaded bytes.
-priv fn accept_hit(cfg: Config, s: Step, c: Candidate, hit: Hit, reused: bool) -> Built needs { Machine } fails { Problem } {
+priv fn accept_hit(cfg: Config, s: Step, c: Candidate, hit: Hit, reused: bool, waited_ms: u64) -> Built needs { Machine } fails { Problem } {
     let result = finish_step(cfg, s, c, hit.sum, reused)?
     let dest = parent(result.dest)
     if hit.path != dest {
-        if exists(dest)? {
-            if verify(dest)? != hit.sum { fail fault(.Integrity, "conflicting record ${c.id}", "") }
-        } else { publish(hit.path, dest)? }
-        if reused { step_event(.Restored, s, c.key, 0, 0) }
-    } else { step_event(.Reuse, s, c.key, 0, 0) }
+        let _ = publish_record(cfg, c.id, hit.path, hit.sum)?
+        if reused { step_progress(.Restored, s, c.key, "", waited_ms) }
+    } else { step_progress(.Reuse, s, c.key, "", waited_ms) }
     result
 }
 
@@ -90,23 +129,27 @@ priv fn accept_hit(cfg: Config, s: Step, c: Candidate, hit: Hit, reused: bool) -
 // to the normal ready-step path, without publishing an incomplete closure.
 priv fn cached_step(
     cfg: Config, sites: Vec<Site>, p: Plan, plans: Vec<Option<Candidate>>, i: u64,
-    built: Vec<Built>, mut staged: Vec<Option<Hit>>, mut order: Vec<u64>,
+    built: Vec<Built>, mut staged: Vec<Option<Hit>>, mut order: Vec<u64>, mut flights: Vec<i32>,
 ) -> bool needs { Machine } fails { Problem } {
     if built[i].dest != "" || staged[i] is .Some { .. } { return true }
     let c = plans[i].clone() ?? { return false }
-    let hit = lookup(cfg, sites, c)? ?? { return false }
-    // Preserve the native launch shortcut for a verified, self-contained
-    // Darwin/Windows root. Exports still include every declared input.
-    let standalone = cfg.launch && cfg.options.peers.len() == 0 && p.roots.len() == 1 && p.roots[0] == i &&
-        !linux_format(c.identity.action.runsOn) && hit.path == "${cfg.home}/store/${c.id}" &&
-        store_leak(hit.path, c.identity.action)? == ""
-    let refs: Vec<str> = if standalone { [] } else { canonical_references(hit.path, c.identity, c.id)? }
+    let local = local_hit(cfg, c)?
+    if local is .None {
+        if cfg.options.offline || (sites.len() == 0 && (!c.shareable || !cfg.options.cache)) { return false }
+        let flight = try_flight(cfg, c.key)?
+        if flight == -2 { return false }
+        flights.push(flight)
+        local = local_hit(cfg, c)?
+        if local is .None { local = download_hit(cfg, sites, c)? }
+    }
+    let hit = local ?? { return false }
+    let refs = canonical_references(hit.path, c.identity, c.id)?
     for id in refs {
         let found = false
         for j in 0..c.identity.inputs.len() {
             if c.identity.inputs[j].id != id { continue }
             let next = p.steps[i].inputs[j].step
-            if !cached_step(cfg, sites, p, plans, next, built, mut staged, mut order)? { return false }
+            if !cached_step(cfg, sites, p, plans, next, built, mut staged, mut order, mut flights)? { return false }
             found = true
             break
         }
@@ -121,15 +164,17 @@ priv fn cached_roots(cfg: Config, sites: Vec<Site>, p: Plan, plans: Vec<Option<C
     needs { Machine } fails { Problem } {
     if cfg.full { return }
     for root in p.roots {
-        if built[root].dest != "" || (p.steps[root].inputs.len() == 0 && cfg.options.peers.len() == 0) { continue }
+        if built[root].dest != "" || (p.steps[root].inputs.len() == 0 && (cfg.options.peers.len() == 0 || !cfg.options.offline)) { continue }
         let staged: Vec<Option<Hit>> = []
         for _ in 0..p.steps.len() { staged.push(.None) }
         let order: Vec<u64> = []
-        if !cached_step(cfg, sites, p, plans, root, built, mut staged, mut order)? { continue }
+        let flights: Vec<i32> = []
+        defer { for k in 0..flights.len() { casket.close_fd(flights[k]) } }
+        if !cached_step(cfg, sites, p, plans, root, built, mut staged, mut order, mut flights)? { continue }
         for i in order {
             let c = plans[i].clone() ?? fail problem("missing cached step")
             let hit = staged[i].clone() ?? fail problem("missing cached record")
-            built[i] = accept_hit(cfg, p.steps[i], c, hit, true)?
+            built[i] = accept_hit(cfg, p.steps[i], c, hit, true, 0)?
         }
     }
 }

@@ -42,7 +42,12 @@ priv layer Renderer: thorn.Events needs { thorn.Runtime, Console } {
             },
             .Warning => log("thorn: ${update.message}"),
             .Miss => if verbose { log("cache miss: $detail: ${update.message}") },
-            .Waiting => progress("waiting","for another Thorn process to release the store lock"),
+            .Waiting => match update.wait_reason {
+                "flight" | "store" => progress("waiting", "$detail · another build"),
+                "local-slot" => progress("waiting", "$detail · local CPU capacity"),
+                "home" | "" => progress("waiting", "for another Thorn process to release the store lock"),
+                _ => progress("waiting", "for another Thorn process to release the ${update.wait_reason} lock"),
+            },
             .Check => if color(2) && !verbose && !run { progress("check","$detail  ${update.position}/${update.total}") },
             .Resolve => if terminal(2) && (!run || verbose) { progress("resolve",detail) },
             .Fetch => progress("fetch",detail),

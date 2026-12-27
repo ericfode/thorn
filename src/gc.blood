@@ -4,6 +4,27 @@ priv fn gc_dir(path: str) needs { Machine } fails { Problem } {
     if !dir(path)? || absolute(path)? != path { fail problem("invalid gc directory: $path") }
 }
 
+// Only apply can unlink inactive leases: registration takes the shared home
+// barrier. A command exiting during the scan can retain extra records for this
+// pass, but no new command can start using a record we decided to collect.
+priv fn active_leases(home: str, apply: bool, mut roots: Vec<str>, mut runtimes: Vec<str>) needs { Machine } fails { Problem } {
+    let base = "$home/leases"
+    if !dir(base)? { return }
+    gc_dir(base)?
+    for name in names(base)? {
+        if !store_id(name) && !valid_hash(name) { continue }
+        let path = "$base/$name"
+        let fd = Sys.lock(c(path)?, 2)
+        if fd == -2 {
+            if store_id(name) { roots.push(name.clone()) } else { runtimes.push(name.clone()) }
+            continue
+        }
+        ok(fd)?
+        casket.close_fd(fd)
+        if apply { remove(path)? }
+    }
+}
+
 // A generation owns one absolute store output link per package. Inspect the
 // directory entries, not just exists(), so dangling links cannot hide roots.
 priv fn gc_roots(base: str, store: str, mut live: Vec<str>) -> bool needs { Machine } fails { Problem } {
@@ -62,7 +83,13 @@ priv fn collect(cfg: Config, apply: bool) -> Vec<str> needs { Machine } fails { 
     let home = cfg.home
     let store = "$home/store"
     gc_dir(store)?
-    let live: Vec<str> = []
+    let roots: Vec<str> = []
+    let runtimes: Vec<str> = []
+    active_leases(home, apply, mut roots, mut runtimes)?
+    // Reconstruct live commands' edges even if a references file was lost
+    // or truncated. The process that took the lease verified their bytes.
+    let live = activation_closure(home, roots, false)?
+    let active = live.len()
     let base = "$home/profile"
     if names(home)?.contains("profile") {
         let previous = gc_roots(base, store, mut live)?
@@ -82,11 +109,14 @@ priv fn collect(cfg: Config, apply: bool) -> Vec<str> needs { Machine } fails { 
         let path = "$store/${live[i]}"
         i += 1
         if legacy_record(path)? { continue }
+        let fd = record_lock(path, true)?
+        defer { casket.close_fd(fd) }
         gc_dir(path)?
         let record = edges(path)?
         if valid_hash(record.source) { trees.push(record.source.clone()) }
         for ar in record.action.archives { sources.push(ar.sha256.clone()) }
         if record.action.source.sha256 != "" { sources.push(record.action.source.sha256.clone()) }
+        if i <= active { continue } // Already traversed canonical edges above.
         let standalone = exists("$path/standalone")? && read("$path/standalone")? == read("$path/digest")?.trim()
         // Darwin and Windows cannot infer liveness from a canonical prefix.
         // A pre-peer standalone marker on such a record proves too little.
@@ -129,7 +159,7 @@ priv fn collect(cfg: Config, apply: bool) -> Vec<str> needs { Machine } fails { 
     if dir("$home/runtime")? {
         let current = Sys.assets() ?? ""
         for name in names("$home/runtime")? {
-            if name != current { unused.push("runtime/$name") }
+            if name != current && !runtimes.contains(name) { unused.push("runtime/$name") }
         }
     }
     // Pins are tiny and record where a blob came from; keep them.
@@ -137,10 +167,11 @@ priv fn collect(cfg: Config, apply: bool) -> Vec<str> needs { Machine } fails { 
         let blob = valid_hash(name) || (name.len == 128 && std.text.is_char_boundary(name, 64) && valid_hash(name[0..64]) && valid_hash(name[64..128]))
         if blob && !sources.contains(name) { unused.push("sources/$name") }
     }
-    if dir("$home/peer-trees")? {
-        gc_dir("$home/peer-trees")?
-        for name in names("$home/peer-trees")? {
-            if valid_hash(name) && !trees.contains(name) { unused.push("peer-trees/$name") }
+    for cache in ["peer-trees", "source-trees"] {
+        if !dir("$home/$cache")? { continue }
+        gc_dir("$home/$cache")?
+        for name in names("$home/$cache")? {
+            if valid_hash(name) && !trees.contains(name) { unused.push("$cache/$name") }
         }
     }
     if apply {

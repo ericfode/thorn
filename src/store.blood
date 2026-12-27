@@ -1,0 +1,96 @@
+namespace thorn;
+
+// A verified generation is immutable. Only exclusive GC may collect it,
+// and all operations already hold the shared home barrier. Take one record
+// lock at a time, never across an outgoing RPC or a dependency traversal.
+priv fn record_lock(path: str, shared: bool) -> i32 needs { Machine } fails { Problem } {
+    let id = leaf(path)
+    if !store_id(id) { fail fault(.Integrity, "invalid store record: $id", "") }
+    store_lock("${parent(parent(path))}/locks/store-${id[0..64]}", shared)?
+}
+
+// Missing or malformed metadata is evidence of damage. Failure to read a
+// present file, stat a directory or hash a tree is not.
+priv fn record_text(path: str) -> str needs { Machine } fails { Problem } {
+    if kind(path)? != std.sys.FileKind.File { fail fault(.Integrity, "missing record file: $path", "") }
+    let body = std.sys.Fs.read(path) ?? fail fault(.Io, "cannot read $path", "")
+    std.text.from_utf8_slice(body.view_of()) ?? fail fault(.Integrity, "invalid record file: $path", "")
+}
+
+priv fn load_identity(path: str) -> Identity needs { Machine } fails { Problem } {
+    let body = record_text("$path/identity.json")?
+    let identity = try { std.json.decode<Identity>(body)? } catch { _ => fail fault(.Integrity, "invalid identity: $path", "") }
+    try { validate_identity(leaf(path), identity)? } catch { err => fail fault(.Integrity, err.message, err.hint) }
+    identity
+}
+
+priv fn verify_locked(path: str) -> str needs { Machine } fails { Problem } {
+    if !dir(path)? { fail fault(.Integrity, "invalid record: $path", "") }
+    let identity = load_identity(path)?
+    check_output_tree("$path/files", identity.action.outputs)?
+    let relocated = exists("$path/portable")?
+    if relocated { check_output_tree("$path/portable", identity.action.outputs)? }
+    let got = digest(canonical(path)?)?
+    if got != record_text("$path/digest")?.trim() { fail fault(.Integrity, "cache verification failed: $path", "") }
+    let foreign = canonical_only(identity)?
+    if foreign != exists("$path/canonical-only")? || (foreign && (relocated || exists("$path/runtime")? || record_text("$path/canonical-only")? != got)) {
+        fail fault(.Integrity, "incompatible record layout: $path", "")
+    }
+    if relocated || exists("$path/runtime")? {
+        let stamp = runtime_stamp(parent(path), got, digest("$path/files")?)
+        if !relocated || stamp != record_text("$path/runtime")? { fail fault(.Integrity, "runtime cache verification failed: $path", "") }
+    }
+    got
+}
+
+priv fn verify(path: str) -> str needs { Machine } fails { Problem } {
+    let fd = record_lock(path, true)?
+    defer { casket.close_fd(fd) }
+    verify_locked(path)?
+}
+
+// A miss does not queue behind a long-running executor. The eventual owner
+// must check again under EX. Drop SH before taking EX to repair damage.
+priv fn probe_record(cfg: Config, id: str, verb: str) -> str needs { Machine } fails { Problem } {
+    let path = "${cfg.home}/store/$id"
+    if !exists(path)? { return "" }
+    try { return verify(path)? } catch { err => if !(err.kind is .Integrity) { fail err } }
+    let fd = record_lock(path, false)?
+    defer { casket.close_fd(fd) }
+    repair_locked(cfg, id, verb)?
+}
+
+priv fn stored_digest(cfg: Config, id: str) -> str needs { Machine } fails { Problem } {
+    probe_record(cfg, id, "rebuilding")?
+}
+
+// Only an explicit integrity failure, confirmed while owning the destination,
+// permits quarantine. A competing repair may already have won.
+priv fn repair_locked(cfg: Config, id: str, verb: str) -> str needs { Machine } fails { Problem } {
+    let path = "${cfg.home}/store/$id"
+    if !exists(path)? { return "" }
+    try { verify_locked(path)? } catch {
+        err => {
+            if !(err.kind is .Integrity) { fail err }
+            notice(.Warning, id[65..id.len], "$verb: ${err.message}")
+            discard(cfg, path)?
+            ""
+        },
+    }
+}
+
+priv fn stored_locked(cfg: Config, id: str) -> str needs { Machine } fails { Problem } {
+    repair_locked(cfg, id, "rebuilding")?
+}
+
+// Importers stage and validate privately, including coordinator fetch pins.
+// A valid winner can be reused, never overwritten by a conflicting digest.
+priv fn publish_record(cfg: Config, id: str, stage: str, sum: str) -> bool needs { Machine } fails { Problem } {
+    let path = "${cfg.home}/store/$id"
+    let fd = record_lock(path, false)?
+    defer { casket.close_fd(fd) }
+    let current = stored_locked(cfg, id)?
+    if current == "" { publish(stage, path)?; return true }
+    if current != sum { fail fault(.Integrity, "conflicting cache record: $id", "") }
+    false
+}

@@ -51,19 +51,22 @@ priv fn serve_inventory(cfg: Config, have: Have) -> Want needs { Machine } fails
     let want = Want { records: [], trees: [], raw: [], present: [] }
     for id in have.records {
         if !store_id(id) { fail serve_error("protocol", "invalid inventory record") }
-        let path = "${cfg.home}/store/$id"
-        if exists(path)? {
-            want.present.push(PeerDigest { id: id.clone(), digest: verify(path)? })
-        } else { want.records.push(id.clone()) }
+        let sum = stored_digest(cfg, id)?
+        if sum == "" { want.records.push(id.clone()) }
+        else { want.present.push(PeerDigest { id: id.clone(), digest: sum }) }
     }
     for hash in have.trees {
         if !valid_hash(hash) { fail serve_error("protocol", "invalid tree digest") }
+        let reader = store_lock("${cfg.home}/locks/source-$hash", true)?
+        defer { casket.close_fd(reader) }
         let path = peer_tree(cfg, hash)
         if !dir(path)? { want.trees.push(hash.clone()) }
         else if digest(path)? != hash { fail fault(.Integrity, "corrupt source tree $hash", "") }
     }
     for hash in have.raw {
         if !valid_hash(hash) { fail serve_error("protocol", "invalid archive digest") }
+        let reader = store_lock("${cfg.home}/locks/source-$hash", true)?
+        defer { casket.close_fd(reader) }
         let path = "${cfg.home}/sources/$hash"
         if !exists(path)? { want.raw.push(hash.clone()) }
         else if file_hash(path)? != hash { fail fault(.Integrity, "corrupt archive $hash", "") }
@@ -103,10 +106,7 @@ priv fn serve_import(cfg: Config, item: Record, blob: str) needs { Machine } fai
     let stage = "${cfg.tmp}/record"
     let dest = "${cfg.home}/store/$id"
     import_peer_record(stage, dest, blob, item)?
-    let fd = step_lock("${cfg.home}/locks/store-${id[0..64]}")?
-    defer { casket.close_fd(fd) }
-    if !exists(dest)? { publish(stage, dest)?; return }
-    if verify(dest)? != item.digest { fail fault(.Integrity, "conflicting peer record $id", "") }
+    let _ = publish_record(cfg, id, stage, item.digest)?
 }
 
 priv fn serve_error(code: str, message: str) -> PeerError {
@@ -122,11 +122,42 @@ priv fn serve_body<T: std.Json>(msg: Envelope) -> T fails { PeerError } {
     try { peer_body<T>(msg)? } catch { err => fail PeerError { code: "protocol", problem: err } }
 }
 
-priv fn serve_progress(rid: u64, phase: Phase, build: PeerBuild) needs { Machine } fails { Problem } {
+priv fn serve_progress(rid: u64, phase: Phase, build: PeerBuild, reason: str, waited: u64) needs { Machine } fails { Problem } {
     let update = Progress {
-        phase, subject: build.identity.action.name.clone(), version: build.version.clone(), key: build.id[0..64].clone(),
+        phase, wait_reason: reason.clone(), waited_ms: waited, subject: build.identity.action.name.clone(), version: build.version.clone(), key: build.id[0..64].clone(),
     }
     stdio_reply(rid, "progress", std.json.encode(PeerProgress { update }), "")?
+}
+
+// An incoming build competes for the same physical slots as local work.
+priv fn execute_peer(cfg: Config, rid: u64, build: PeerBuild, s: Step, refs: Vec<str>, work: str, source: str)
+    -> str needs { Machine } fails { Problem } {
+    let prior = guard_peer_signals(cfg.options)?
+    defer { unguard_peer_signals(cfg.options, mut prior) }
+    prepare_inputs(cfg, s)?
+    let want = if s.action.archives.len() != 0 || s.action.files.len() != 0 { 1u64 } else { cfg.options.cores }
+    let start = std.sys.Clock.now()
+    let grant = try_grant(cfg, want)?
+    let waiting = grant.slots.len() == 0
+    if waiting { serve_progress(rid, .Waiting, build, "local-slot", 0)? }
+    while grant.slots.len() == 0 {
+        cancelled(cfg.options)?
+        std.sys.Clock.sleep(std.time.millis(10))
+        grant = provide { std.mem.Arena } { try_grant(cfg, want)? }
+    }
+    defer { release_grant(grant) }
+    let elapsed = if waiting { (std.sys.Clock.now() - start) / 1000000 } else { 0u64 }
+    serve_progress(rid, action_phase(s.action), build, "", elapsed)?
+    let handle = start_action(cfg, build.identity, refs, work, source, grant.slots.len())?
+    errdefer { Sys.cancel_worker(handle) }
+    loop {
+        cancelled(cfg.options)?
+        let rc = Sys.poll_worker(handle)
+        ok(rc)?
+        if rc > 0 { break }
+        std.sys.Clock.sleep(std.time.millis(3))
+    }
+    action_result(work, s)?
 }
 
 // Only canonical store slots and a digest-addressed snapshot enter the
@@ -146,7 +177,7 @@ priv fn serve_build(cfg: Config, options: ServeOptions, rid: u64, build: PeerBui
     if build.version.len > 1024 || build.input_digests.len() != identity.inputs.len() {
         fail serve_error("protocol", "invalid build metadata")
     }
-    serve_progress(rid, .Check, build)?
+    serve_progress(rid, .Check, build, "", 0)?
     let config = cfg.clone()
     config.options.offline = cfg.options.offline || !options.allow_network || !build.allow_network
     if a.network != "" && config.options.offline { fail serve_error("denied", "peer network access denied") }
@@ -154,8 +185,10 @@ priv fn serve_build(cfg: Config, options: ServeOptions, rid: u64, build: PeerBui
     for i in 0..identity.inputs.len() {
         let dep = identity.inputs[i]
         let path = "${cfg.home}/store/${dep.id}"
+        let reader = record_lock(path, true)?
+        defer { casket.close_fd(reader) }
         if !exists(path)? { fail serve_error("missing_input", "missing build input ${dep.id}") }
-        if verify(path)? != build.input_digests[i] || !load_identity(path)?.action.outputs.contains(dep.slot) {
+        if verify_locked(path)? != build.input_digests[i] || !load_identity(path)?.action.outputs.contains(dep.slot) {
             fail serve_error("integrity", "input digest or slot mismatch for ${dep.id}")
         }
         refs.push("${canonical(path)?}/${dep.slot}")
@@ -165,22 +198,25 @@ priv fn serve_build(cfg: Config, options: ServeOptions, rid: u64, build: PeerBui
     defer { casket.close_fd(fd) }
     // Duplicate requests wait for the first publisher before competing for
     // a job slot. A verified hit consumes no execution capacity.
-    if exists(dest)? { return PeerBuilt { id: id.clone(), digest: verify(dest)?, reused: true } }
+    let current = stored_locked(cfg, id)?
+    if current != "" { return PeerBuilt { id: id.clone(), digest: current, reused: true } }
     let slot = serve_slots(cfg, options.max_jobs, true)?
     if slot == -2 { fail serve_error("busy", "no peer build slot available") }
     defer { casket.close_fd(slot) }
     let work = "${cfg.tmp}/work"
     mkdir(work)?
+    let source = ""
     if identity.source != "" {
+        let reader = store_lock("${cfg.home}/locks/source-${identity.source}", true)?
+        defer { casket.close_fd(reader) }
         let tree = peer_tree(cfg, identity.source)
         if !dir(tree)? { fail serve_error("missing_input", "missing source tree ${identity.source}") }
-        copy(tree, "$work/src")?
-        if digest("$work/src")? != identity.source { fail serve_error("integrity", "source snapshot changed") }
+        source = "$work/src"
+        copy(tree, source)?
+        if digest(source)? != identity.source { fail serve_error("integrity", "source snapshot changed") }
     }
-    let phase: Phase = if a.archives.len() != 0 { .Unpack } else if a.files.len() != 0 { .Compose } else { .Build }
-    serve_progress(rid, phase, build)?
     let s = Step { module: 0, version: build.version.clone(), inputs: [], action: a.clone() }
-    let sum = try { execute_action(config, s, identity, refs, work)? } catch {
+    let sum = try { execute_peer(config, rid, build, s, refs, work, source)? } catch {
         err => {
             let issue = err.clone()
             issue.step = step_label(s)
@@ -191,6 +227,7 @@ priv fn serve_build(cfg: Config, options: ServeOptions, rid: u64, build: PeerBui
             fail PeerError { code, problem: issue }
         },
     }
+    publish("$work/record", dest)?
     PeerBuilt { id: id.clone(), digest: sum, reused: false }
 }
 
@@ -279,6 +316,14 @@ priv fn serve_one(engine: Engine, options: ServeOptions, request: Incoming, mut 
     let lease: i32 = -1
     let blob = "$dir/blob"
     if upload || msg.kind == "get_record" {
+        // Publish the workspace and its lease as a unit to an exclusive sweep.
+        let barrier = Sys.lock(c("${engine.options.home}/lock")?, 3)
+        if barrier == -2 {
+            stdio_reply(msg.rid, "error", std.json.encode(serve_error("busy", "peer store is busy")), "")?
+            return request.blob_len == 0
+        }
+        ok(barrier)?
+        defer { casket.close_fd(barrier) }
         try { std.sys.Fs.create_dir_mode(dir, 448u32)? } catch { _ => fail fault(.Io, "cannot stage peer transfer", "") }
         lease = try { step_lock("$dir/lease")? } catch { err => { clean(dir); fail err } }
     }

@@ -177,6 +177,27 @@ priv fn route(reg: str, name: str, selector: str) -> std.json.Value needs { Mach
     set(pin, "recipe", text(entry[2..entry.len].clone()))
 }
 
+priv fn cached_bundle(cfg: Config, hash: str) -> bool needs { Machine } fails { Problem } {
+    let fd = store_lock("${cfg.home}/locks/recipe-$hash", true)?
+    defer { casket.close_fd(fd) }
+    let root = "${cfg.home}/recipes/$hash"
+    dir(root)? && digest(root)? == hash
+}
+
+// Stage outside the lock. In particular never hold a recipe lock over a
+// registry Git export: Git delegates can themselves need a recipe lock.
+priv fn publish_bundle(cfg: Config, address: str, stage: str, hash: str) needs { Machine } fails { Problem } {
+    let fd = step_lock("${cfg.home}/locks/recipe-$hash")?
+    defer { casket.close_fd(fd) }
+    let root = "${cfg.home}/recipes/$hash"
+    if exists(root)? {
+        if dir(root)? && digest(root)? == hash { return }
+        notice(.Warning, address, "replacing damaged recipe bundle $hash")
+        discard(cfg, root)?
+    }
+    publish(stage, root)?
+}
+
 priv fn catalog(cfg: Config, file: str, address: str) -> Module needs { Machine } fails { Problem } {
     if !named(address) { fail problem("invalid package name: $address") }
     let parts = address.split("@")
@@ -210,7 +231,7 @@ priv fn catalog(cfg: Config, file: str, address: str) -> Module needs { Machine 
         if want != "" && !valid_hash(want) { fail problem("invalid recipe digest") }
         let base = "${cfg.home}/recipes"
         let bundle = want.clone()
-        if want == "" || !dir("$base/$want")? || digest("$base/$want")? != want {
+        if want == "" || !cached_bundle(cfg, want)? {
             let stage = temp(cfg.home)?
             defer { if exists(stage) ?? false { clean(stage) } }
             let revision = prop(selection, "revision")
@@ -229,12 +250,7 @@ priv fn catalog(cfg: Config, file: str, address: str) -> Module needs { Machine 
                 bundle = digest(stage)?
             }
             if want != "" && bundle != want { fail fault(.Unlocked, "missing pinned recipe for $address", "restore the snapshot or update explicitly") }
-            let root = "$base/$bundle"
-            if exists(root)? && (!dir(root)? || digest(root)? != bundle) {
-                notice(.Warning, address, "replacing damaged recipe bundle $bundle")
-                discard(cfg, root)?
-            }
-            if !dir(root)? { publish(stage, root)? }
+            publish_bundle(cfg, address, stage, bundle)?
             selection = set(selection, "bundle", text(bundle))
             if want == "" {
                 if registry_revision(cfg)? is .Some { value } { selection = set(selection, "revision", text(value)) }

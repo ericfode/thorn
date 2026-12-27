@@ -1,0 +1,46 @@
+namespace thorn;
+
+priv struct Leases { fds: Vec<i32>, released: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false) }
+
+// Register roots and their runtime before dropping the session's home lock.
+// A shared descriptor is the lease. Its file is only a rendezvous point.
+// In the CLI, flag 4 hands just these descriptors through exec to the command.
+// Library descriptors remain close-on-exec and belong to the returned value.
+priv fn lease_outputs(home: str, build: Build) -> Leases needs { Machine } fails { Problem } {
+    let base = "$home/leases"
+    mkdir(base)?
+    let assets = Sys.assets() ?? fail problem("missing runtime identity")
+    if !valid_hash(assets) { fail problem("invalid runtime identity") }
+    let names: Vec<str> = [assets.clone()]
+    for root in build.roots {
+        let id = leaf(parent(parent(root.path)))
+        if !store_id(id) { fail problem("invalid output lease: ${root.path}") }
+        if !names.contains(id) { names.push(id) }
+    }
+    let leases = Leases { fds: [] }
+    errdefer { release_outputs(leases) }
+    for name in names {
+        let fd = Sys.lock(c("$base/$name")?, 5)
+        ok(fd)?
+        leases.fds.push(fd)
+    }
+    leases
+}
+
+// The atomic flag prevents cloning the owner or closing a reused descriptor
+// when the host calls release twice.
+priv fn release_outputs(leases: Leases) needs { casket.Native } {
+    if std.sync.Atomic.swap<bool>(leases.released, true, .AcqRel) { return }
+    for fd in leases.fds { casket.close_fd(fd) }
+}
+
+/// End GC protection after the last child or other user of these outputs
+/// has finished. Long-lived hosts should defer this at acquisition.
+pub fn Environment.release(env: Environment) needs { casket.Native } {
+    release_outputs(env.leases)
+}
+
+/// End GC protection after the launched command has finished.
+pub fn Launch.release(launch: Launch) needs { casket.Native } {
+    release_outputs(launch.leases)
+}

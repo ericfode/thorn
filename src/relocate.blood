@@ -25,12 +25,12 @@ priv fn canonical_only(identity: Identity) -> bool needs { std.sys.Env } fails {
 }
 
 priv fn check_output_tree(base: str, outputs: Vec<str>) needs { std.sys.Fs } fails { Problem } {
-    if !dir(base)? { fail problem("invalid output tree: $base") }
+    if !dir(base)? { fail fault(.Integrity, "invalid output tree: $base", "") }
     let entries = names(base)?
-    if entries.len() != outputs.len() { fail problem("invalid output tree: $base") }
+    if entries.len() != outputs.len() { fail fault(.Integrity, "invalid output tree: $base", "") }
     for slot in outputs {
         // Exact spelling matters on case-insensitive filesystems.
-        if !entries.contains(slot) || !dir("$base/$slot")? { fail problem("missing output $slot in $base") }
+        if !entries.contains(slot) || !dir("$base/$slot")? { fail fault(.Integrity, "missing output $slot in $base", "") }
     }
 }
 
