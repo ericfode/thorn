@@ -94,8 +94,39 @@ fn exercise(base: str, program: str, overlap: bool) needs { thorn.Machine, std.t
     exercise_pair(base, overlap)?
     if std.os.linux() { require(warm.build.reused == 1, "skip build-only tool")? }
     exercise_peer(base, program, target)?
+    exercise_checks(e, base)?
     thorn.test_source_digest(base)?
     let _ = try std.sys.Stdio.write_out("host ${std.sys.Process.pid()}\n")
+}
+
+fn exercise_checks(e: thorn.Engine, base: str) needs { thorn.Machine } fails { thorn.Problem } {
+    let target = thorn.Target { recipe: "$base/checks.js" }
+    let plan = e.plan(target)?
+    require(plan.roots.len() == 1 && plan.checks.len() == 1, "separate build and check roots")?
+    require(plan.steps[plan.roots[0]].action.name == "check-input" &&
+        plan.steps[plan.checks[0]].action.name == "unit", "plan identifies the check")?
+
+    let cold = e.test(target, thorn.TestOptions {})?
+    require(cold.passed == 1 && cold.executed == 1 && cold.reused == 0 && cold.checks.len() == 1, "cold check")?
+    let first = cold.checks[0]
+    require(first.name == "unit" && first.status == "passed" && !first.reused && first.output == "", "cold outcome")?
+
+    let junk = "$base/check-source/nested/scratch.tmp"
+    try { std.sys.Fs.write(junk, std.bytes.of_str("changed excluded file\n"))? } catch {
+        _ => fail thorn.problem("cannot change excluded check source"),
+    }
+
+    let warm = e.test(target, thorn.TestOptions { checks: ["unit"], logs: true })?
+    require(warm.passed == 1 && warm.executed == 0 && warm.reused == 1 && warm.checks.len() == 1, "cached filtered source")?
+    let cached = warm.checks[0]
+    require(cached.reused && cached.id == first.id && cached.digest == first.digest &&
+        cached.output == "check result\n", "verified log replay")?
+
+    let fresh = e.test(target, thorn.TestOptions { checks: ["unit"], fresh: true, logs: true })?
+    require(fresh.passed == 1 && fresh.executed == 1 && fresh.reused == 0 && fresh.checks.len() == 1, "fresh check")?
+    let rerun = fresh.checks[0]
+    require(!rerun.reused && rerun.id == first.id && rerun.digest == first.digest &&
+        rerun.output == cached.output, "fresh check preserves canonical receipt")?
 }
 
 fn exists(path: str) -> bool needs { std.sys.Fs } fails { thorn.Problem } {
@@ -187,7 +218,8 @@ fn exercise_peer(base: str, program: str, target: thorn.Target) needs { thorn.Ma
     })?
     let status = client.probe_peer("loopback")?
     require(status.name == "loopback" && status.protocol == 1 && status.builder.platform == platform &&
-        status.max_jobs == 2 && status.busy == 0 && status.can_script && !status.cache_only && !status.allow_network,
+        status.max_jobs == 2 && status.busy == 0 && status.can_script && !status.cache_only && !status.allow_network &&
+        status.features.contains("thorn-check-v1") && status.features.contains("source-exclude-v1"),
         "embedded peer status")?
     let build = client.build(target)?
     require(build.built == 1 && build.reused == 0 && build.roots[0].slot == "out", "embedded peer build")?

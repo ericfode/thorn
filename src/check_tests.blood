@@ -1,0 +1,125 @@
+namespace thorn;
+
+priv fn check_fixture_action() -> Action {
+    Action {
+        name: "unit", platform: "linux-amd64", runsOn: "linux-amd64",
+        outputs: ["out"], source: Source {}, script: "", argv: [Arg { text: "/command" }],
+        tools: [], env: [Binding { name: "MODE", value: Arg { text: "test" } }], files: [],
+    }
+}
+
+test "check commitment hashes ordered input IDs, slots and canonical digests" {
+    let prefix = std.text.repeat("a", 64)
+    let id = "${prefix}-app"
+    let inputs: Vec<Dependency> = [Dependency { id: id.clone(), slot: "out" }, Dependency { id: id.clone(), slot: "data" }]
+    let digest = std.text.repeat("b", 64)
+    let sums: Vec<str> = [digest.clone(), digest.clone()]
+    let commitment = check_commitment(inputs, sums)?
+    // SHA-256 of compact JSON with fields ordered id, slot, digest on each edge.
+    assert commitment == "5e38412dee1118ef21ae9d2bdd146e328be16a4b5f7fef46f89f326be85d85e6"
+    assert check_commitment([], [])? == "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+    assert check_commitment([inputs[1].clone(), inputs[0].clone()], sums)? != commitment
+    assert check_commitment([inputs[0].clone(), Dependency { id: id.clone(), slot: "doc" }], sums)? != commitment
+    let other = Dependency { id: "${prefix}-other", slot: "data" }
+    assert check_commitment([inputs[0].clone(), other], sums)? != commitment
+    assert check_commitment(inputs, [digest.clone(), std.text.repeat("c", 64)])? != commitment
+
+    let invalid: Vec<Vec<str>> = [[], [digest.clone()], [digest.clone(), digest.clone(), digest.clone()],
+        [digest.clone(), ""], [digest.clone(), std.text.repeat("B", 64)]]
+    for candidate in invalid {
+        let message = try { let _ = check_commitment(inputs, candidate)?; "" } catch { err => err.message.clone() }
+        assert message.contains("check input")
+    }
+}
+
+test "check identity binds artifact bytes without changing dependency IDs" {
+    let plain = check_fixture_action()
+    let builder = PeerBuilder { platform: "linux-amd64", policy: "thorn:linux-v5", shell: std.text.repeat("a", 64), toolchain: "" }
+    let prefix = std.text.repeat("b", 64)
+    let inputs: Vec<Dependency> = [Dependency { id: "${prefix}-app", slot: "out" }]
+    let sums: Vec<str> = [std.text.repeat("c", 64)]
+    assert !is_check(plain)
+
+    let bound = plain.clone()
+    bind_check(mut bound, inputs, sums)?
+    assert is_check(bound)
+    assert bound.env.len() == 3
+    assert bound.env[0].name == "MODE"
+    assert bound.env[1].name == "THORN_CHECK_INPUTS" && bound.env[1].value.input == 0
+    assert bound.env[1].value.text == check_commitment(inputs, sums)?
+    assert bound.env[2].name == "THORN_CHECK_HARNESS" && bound.env[2].value.input == 0
+    assert bound.env[2].value.text == "thorn-check-v1"
+    let identity = make_identity(bound, inputs, "", builder)?
+    let id = identity_id(identity)
+    validate_identity(id, identity)?
+    assert id != identity_id(make_identity(plain, inputs, "", builder)?)
+
+    let repeated = plain.clone()
+    bind_check(mut repeated, inputs, sums)?
+    assert identity_id(make_identity(repeated, inputs, "", builder)?) == id
+    let changed = plain.clone()
+    bind_check(mut changed, inputs, [std.text.repeat("d", 64)])?
+    let changed_identity = make_identity(changed, inputs, "", builder)?
+    assert changed_identity.inputs[0].id == identity.inputs[0].id
+    assert changed_identity.inputs[0].slot == identity.inputs[0].slot
+    assert identity_id(changed_identity) != id
+}
+
+test "source exclusions accept relative paths and reject invalid native patterns" {
+    let good = Source { local: ".", exclude: ["*.tmp", "gen/*/scratch", "root-only", "some path/file"] }
+    check_exclusions(good)?
+    let encoded = std.json.encode(good)
+    let decoded = std.json.decode<Source>(encoded)?
+    assert decoded.exclude == good.exclude
+    assert !std.json.encode(Source { local: "." }).contains("exclude")
+
+    for path in ["", ".", "..", "./file", "one/../two", "one/./two", "/file", "file/",
+        "one//two", "one\\two", "C:/file", "one:two", "one\ntwo", "one\rtwo", "one\ttwo", "one\x7ftwo"] {
+        let src = Source { local: ".", exclude: [path.clone()] }
+        let message = try { check_exclusions(src)?; "" } catch { err => err.message.clone() }
+        assert message.contains("source.exclude")
+    }
+    let duplicate = Source { local: ".", exclude: ["*.tmp", "*.tmp"] }
+    let nonlocal = Source { git: "https://example.invalid/app.git@rev", exclude: ["*.tmp"] }
+    let duplicate_error = try { check_exclusions(duplicate)?; "" } catch { err => err.message.clone() }
+    let nonlocal_error = try { check_exclusions(nonlocal)?; "" } catch { err => err.message.clone() }
+    assert duplicate_error.contains("duplicate source.exclude")
+    assert nonlocal_error.contains("source.exclude requires a local directory")
+}
+
+test "Plan emits check indices separately and reads plans without checks" {
+    let app = check_fixture_action()
+    app.name = "app"
+    let plan = Plan {
+        steps: [Step { module: 0, inputs: [], action: app },
+            Step { module: 0, inputs: [Input { step: 0, slot: "out" }], action: check_fixture_action() }],
+        roots: [0], checks: [1],
+    }
+    let encoded = std.json.encode(plan)
+    assert encoded.ends_with(",\"roots\":[0],\"checks\":[1]}")
+    let decoded = std.json.decode<Plan>(encoded)?
+    assert decoded.steps[decoded.roots[0]].action.name == "app"
+    assert decoded.steps[decoded.checks[0]].action.name == "unit"
+    let legacy = std.json.decode<Plan>("{\"steps\":[],\"roots\":[]}")?
+    assert legacy.checks.len() == 0
+    assert std.json.encode(legacy) == "{\"steps\":[],\"roots\":[]}"
+}
+
+test "TestResult JSON only includes nonempty captured output" {
+    let result = TestResult {
+        checks: [
+            CheckOutcome { name: "unit", id: "unit-id", digest: "digest-a", status: "passed", reused: false },
+            CheckOutcome { name: "lint", id: "lint-id", digest: "digest-b", status: "passed", reused: true, output: "lint ok\n" },
+        ], passed: 2, executed: 1, reused: 1,
+    }
+    let encoded = std.json.encode(result)
+    assert encoded == std.text.join([
+        "{\"checks\":[{\"name\":\"unit\",\"id\":\"unit-id\",\"digest\":\"digest-a\",\"status\":\"passed\",\"reused\":false},",
+        "{\"name\":\"lint\",\"id\":\"lint-id\",\"digest\":\"digest-b\",\"status\":\"passed\",\"reused\":true,\"output\":\"lint ok\\n\"}],",
+        "\"passed\":2,\"executed\":1,\"reused\":1}",
+    ], "")
+    let decoded = std.json.decode<TestResult>(encoded)?
+    assert decoded.checks[0].output == ""
+    assert decoded.checks[1].output == "lint ok\n"
+    assert decoded.checks[1].reused && decoded.passed == 2 && decoded.executed == 1 && decoded.reused == 1
+}

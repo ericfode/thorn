@@ -191,6 +191,91 @@ test "run consumes local jobs before its package and forwards child options" {
     assert duplicate.error.contains("only once") && duplicate.args == ["hello"]
 }
 
+test "test scans selectors, cache options, platform, and peer settings" {
+    let parsed = scan_arguments("test", [
+        "--peer", "one", "./project.js", "unit", "--fresh", "--logs", "--platform", "linux-arm64",
+        "--peer", "two", "--prefer-peer", "--local-jobs", "4", "--json", "lint", "--cores", "2",
+    ])
+    assert parsed.error == "" && parsed.json && !parsed.direct && parsed.command.len() == 0
+    assert parsed.test_options.fresh && parsed.test_options.logs && parsed.platform == "linux-arm64"
+    assert parsed.peers.names == ["one", "two"] && parsed.peers.prefer && !parsed.peers.disabled
+    assert peer_build_command("test")
+    assert parsed.local_jobs == .Some { value: "4" } && parsed.cores == .Some { value: "2" }
+    assert parsed.args == ["./project.js", "unit", "lint"]
+    let local = scan_arguments("test", ["--no-peers"])
+    assert local.error == "" && local.peers.disabled && local.args.len() == 0
+    assert !local.test_options.fresh && !local.test_options.logs
+}
+
+test "test resolves explicit recipes and directories and keeps bare names as selectors" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/checks/unit")?
+        std.sys.Fs.write("/checks/unit/project.js", b"example")?
+        let (implicit, all) = test_request(scan_arguments("test", []))?
+        assert implicit.recipe == "" && implicit.directory == "." && all.checks.len() == 0
+        let (current, selected) = test_request(scan_arguments("test", ["unit"]))?
+        assert current.recipe == "" && current.directory == "." && selected.checks == ["unit"]
+        let (recipe, unit) = test_request(scan_arguments("test", ["./project.js", "--logs", "unit"]))?
+        assert recipe.recipe == "./project.js" && unit.logs && unit.checks == ["unit"]
+        let (directory, lint) = test_request(scan_arguments("test", ["/checks/unit", "lint", "--platform", "linux-arm64"]))?
+        assert directory.recipe == "" && directory.directory == "/checks/unit" && directory.platform == "linux-arm64"
+        assert lint.checks == ["lint"]
+        let (file, _) = test_request(scan_arguments("test", ["/checks/unit/project.js"]))?
+        assert file.recipe == "/checks/unit/project.js"
+        let misplaced = try { let _ = test_request(scan_arguments("test", ["unit", "./project.js"]))?; false } catch {
+            err => err.kind is .Usage && err.message.contains("before the check selectors"),
+        }
+        assert misplaced
+    }
+}
+
+test "test rejects misplaced and incomplete options while keeping the JSON error flag" {
+    for mode in ["build", "plan", "peers", "shell", "install", "run"] {
+        for flag in ["--fresh", "--logs"] {
+            let misplaced = scan_arguments(mode, [flag.clone(), "--json", "unit"])
+            assert misplaced.json && misplaced.error == "$flag applies only to thorn test"
+        }
+    }
+    for flag in ["--cores", "--platform", "--peer", "--local-jobs"] {
+        let missing = scan_arguments("test", [flag.clone(), "--json", "unit"])
+        assert missing.json && missing.error.contains(flag) && missing.args == ["unit"]
+    }
+    let duplicate = scan_arguments("test", ["--cores", "1", "--cores", "2"])
+    assert duplicate.error.contains("only once")
+    provide { std.sim.SimEnvStore, std.sim.SimSysEnv } {
+        assert core_limit(.None)? == 4
+        std.sim.EnvCtrl.set("THORN_CORES", "5")
+        assert core_limit(.None)? == 5
+        std.sim.EnvCtrl.set("THORN_CORES", "bad")
+        assert core_limit(scan_arguments("test", ["--cores", "2"]).cores)? == 2
+        for raw in ["", "0", "17", "-1", "2.5"] {
+            let invalid = try { let _ = core_limit(.Some { value: raw.clone() })?; false } catch {
+                err => err.kind is .Usage && err.message.contains("--cores"),
+            }
+            assert invalid
+        }
+    }
+}
+
+test "test and both run forms stop scanning at the argument boundary" {
+    let child = ["--fresh", "--logs", "--cores", "2", "--platform", "linux-arm64", "--json"]
+    let direct = scan_arguments("run", ["hello", "--fresh", "--logs", "--cores", "2", "--platform", "linux-arm64", "--json"])
+    assert direct.direct && direct.error == "" && !direct.json && direct.command == child
+    let explicit = scan_arguments("run", ["hello", "--", "tool", "--fresh", "--logs", "--json", "--"])
+    assert !explicit.direct && explicit.error == "" && !explicit.json
+    assert explicit.args == ["hello"] && explicit.command == ["tool", "--fresh", "--logs", "--json", "--"]
+    let test_args = scan_arguments("test", ["--logs", "--", "unit", "--json", "--fresh"])
+    assert test_args.error == "" && !test_args.json
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let (_, options) = test_request(test_args)?
+        assert options.logs && !options.fresh && options.checks == ["unit", "--json", "--fresh"]
+        let bad = try { let _ = test_request(scan_arguments("test", ["--bogus"]))?; false } catch {
+            err => err.kind is .Usage && err.message.contains("--bogus"),
+        }
+        assert bad
+    }
+}
+
 test "wait rendering distinguishes contention and reports elapsed time only after a wait" {
     assert waiting_detail("demo", "flight") == "demo · another build of this step"
     assert waiting_detail("demo", "store") == "demo · store record lock"

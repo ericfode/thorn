@@ -77,10 +77,12 @@ let child = env.run(["hello"])?
   pin inputs across operations and `plan` to inspect the graph.
 - `Options.cores` is the per-call CPU budget and defaults to one.
   `Options.local_jobs` sets the shared budget for local and incoming peer
-  builds in one home. Zero selects the available host CPUs, which also cap
-  explicit values. The CLI maps `THORN_LOCAL_JOBS` and `--local-jobs N` to this
-  field. Cache hits, resolution and peer transfers consume no execution
-  permits. Independent steps use spawned worker processes.
+  builds and checks in one home, including calls from separate worktrees.
+  Zero selects the available host CPUs, which also cap explicit values.
+  The CLI maps `THORN_LOCAL_JOBS` and `--local-jobs N` to this field.
+  `THORN_HOME` maps to `Options.home` for CLI callers. Cache hits, resolution
+  and peer transfers consume no execution permits. Independent steps use
+  spawned worker processes.
   The host owns its signal policy by default.
 - `Progress` includes the phase, step and peer information, and messages
   for `Miss` and `Warning`. `Phase.Waiting` reports a `wait_reason` such as
@@ -94,9 +96,10 @@ let child = env.run(["hello"])?
 | --- | --- |
 | `search(term)`, `info(address)`, `versions(name)` | Listings, selected recipe or delegation, releases and aliases |
 | `refresh()` | Registry commit |
-| `plan(target)`, `plan.why(name)` | Typed steps and roots, paths to a dependency; fetches the plan's Git sources into the store |
+| `plan(target)`, `plan.why(name)` | Typed steps, build roots and checks, or paths to a dependency. Planning fetches the plan's Git sources into the store |
 | `build(target)` | All named outputs, one primary output per root, built and reused counts |
-| `probe_peer(name)` | `PeerStatus` with the builder fingerprint, protocol, policy and busy slots |
+| `test(target, options)` | Passing check outcomes and passed, executed and reused counts |
+| `probe_peer(name)` | `PeerStatus` with the builder fingerprint, protocol, policy, busy slots and optional features |
 | `serve(options)` | Serve one THP1 stream until EOF or an error |
 | `environment(target)` | Build and ordered executable directories, including runtime tools |
 | `launch(target, command)` | Prepare a run command for a host to spawn or replace itself with; named registry requests reuse a revision-keyed warm launch cache |
@@ -132,6 +135,48 @@ display or retry from `kind`, never from the message text.
 The optional `thorn.upgrade(offline, allow_downgrade)` operation requires `thorn.UpgradeSys`
 and is specific to a receipted direct installation of the Thorn executable.
 It never updates an ordinary embedding host.
+
+## Run recipe checks
+
+Recipes export [`thorn.check` declarations](README.md#test-a-project)
+beside ordinary build packages. `Plan.roots` and `Plan.checks` hold
+separate lists of step indices in the same plan. `build` and activation
+select ordinary roots. `lock` and `update` cover the inputs of both.
+
+```blood
+let target = thorn.Target { recipe: "./project.js", directory: dir.clone() }
+let result = engine.test(target, thorn.TestOptions { checks: ["unit"], logs: true })?
+let json = std.json.encode(result)
+```
+
+`TestOptions.checks` defaults to all exported checks. Repeated selectors
+run once in export order. Unknown selectors and recipes with no exported
+checks return `NotFound`. `logs` defaults to false. Each `CheckOutcome`
+includes `name`, `id`, the canonical `digest`, `status` (`"passed"`) and
+`reused`. Encoding the `TestResult` omits an empty `output` field. Its
+`passed`, `executed` and `reused` counts cover checks only. Executing a
+check on a peer counts as execution.
+
+The check ID commits to each direct input's ID, slot and canonical digest
+of the whole dependency. On success the harness writes `out/check.json`
+and `out/output.txt`, which holds merged stdout and stderr with runner
+paths normalized and a 1 MiB limit. `logs: true` returns that transcript
+from a verified record. A check that exits nonzero returns a `BuildFailed`
+with its step, exit code and diagnostic tail. Successful checks that
+finished before the failure may already have been cached.
+
+Set `fresh: true` to rerun selected checks on the local builder while
+reusing inputs through ordinary caching. Foreign `runsOn` checks return
+`Usage`. An identical rerun keeps the existing receipt and counts as
+execution. A different canonical digest returns `Integrity` and
+preserves the existing valid record.
+
+A recipe can use `source: { path: ".", exclude: [".cache-local", "*.tmp"] }`
+on a build or a check. The plan exposes the path as `Source.local` and
+the sorted patterns as `Source.exclude`. Empty exclusions are omitted
+from JSON. The same [matching rules](README.md#filter-a-local-source)
+govern the source digest and the staged directory. `Plan.checks` is also
+omitted from JSON when empty.
 
 ## Peer builders and caches
 
@@ -180,6 +225,11 @@ carry `peer`, `sent_bytes` and `received_bytes` for each binary payload.
 `PeerLog` carries a bounded log tail in `message`. An ambiguous disconnect
 triggers a check for a published result. Thorn never blindly resubmits it.
 
+The optional `PeerStatus.features` advertises `thorn-check-v1` for remote
+checks and `source-exclude-v1` for filtered sources. Compatibility
+requires the features used by the action. The peer verifies the input
+digest commitment for submitted checks against the verified input records.
+
 Treat each peer as a trusted producer. Before executing a step, the server
 checks the supplied input digests against its store. For cache hits the
 client checks the requested identity (including input IDs), the blob and
@@ -188,6 +238,9 @@ that the producer followed the recipe. Peer records carry no public cache
 signature. Set `allow_private` only when the peer may receive resolved
 project or delegated actions, Git or local snapshots, private inputs and
 their derived records. The default also withholds their inventory IDs.
+Check receipts and transcripts are derived records, and a supplied
+passing result is only as trustworthy as its producer. Logs persist
+with each successful receipt even if the host requests only the outcome.
 Setting `Options.registry` alone does not make a registry private. A client with
 `cache_only` set only reads. Both sides must enable `allow_network` for
 peer downloads or network-enabled actions.

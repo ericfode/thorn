@@ -159,6 +159,10 @@ priv fn guides() -> Vec<Guide> {
         Guide { group:"Project", name:"build", summary:"Build and print output paths",
             usage:"[file.js | package…] [--platform target]", detail:"Build the selected outputs or reuse verified store entries.\n--platform  Set the target, for example linux-arm64.",
             examples:["", "package.js --platform linux-arm64"] },
+        Guide { group:"Project", name:"test", summary:"Run project checks or reuse verified passes",
+            usage:"[target] [check-selector…] [--fresh] [--logs] [--json] [--cores N] [--platform target]",
+            detail:"Run all exported thorn.check checks, or select checks by name.\nPass a recipe file or explicit directory path (for example ./subdir) before any selectors.\nOmit the target to use the current project.\n--fresh         Execute the selected checks locally with ordinary dependency caching.\n--logs          Include captured output from executed and cached checks.\n--json          Print the structured test result.\n--cores N       Override the per-invocation THORN_CORES budget (1–16).\n--platform      Set the evaluation platform, for example linux-arm64.",
+            examples:["", "unit lint", "./project.js unit --logs", "--fresh unit", "--peer linux-box --prefer-peer"] },
         Guide { group:"Project", name:"why", summary:"Trace a dependency to its root",
             usage:"name [file.js]", detail:"Show each path from a project output to the named input.",
             examples:["gcc", "greeting package.js"] },
@@ -179,7 +183,7 @@ priv fn guides() -> Vec<Guide> {
             examples:["./cache \"${"$"}digest\""] },
         Guide { group:"Peers", name:"peers", summary:"List or probe configured builders",
             usage:"[list | probe NAME | status] [--json]",
-            detail:"List configured peers by default. Probe one alias or use status to probe them all.\nSet THORN_PEERS_CONFIG to override the default config at\n${"$"}{XDG_CONFIG_HOME:-${"$"}HOME/.config}/thorn/peers.json.",
+            detail:"List configured peers by default. Probe one alias or use status to see builder capacity and supported features.\nSet THORN_PEERS_CONFIG to override the default config at\n${"$"}{XDG_CONFIG_HOME:-${"$"}HOME/.config}/thorn/peers.json.",
             examples:["", "probe linux-box", "status --json"] },
         serve_guide(),
     ]
@@ -237,7 +241,8 @@ priv fn help(topic: str) needs { thorn.Runtime, Console } fails { thorn.Problem 
         if peer_options != "" {
             say("\n--local-jobs N  Override THORN_LOCAL_JOBS (1–16, defaults to available host CPUs).")
             say("--peer NAME     Select a configured peer. Repeat to set peer order.")
-            say("--prefer-peer   Prefer a compatible peer for new builds.")
+            let work = if topic == "test" { "checks and their dependencies" } else { "new builds" }
+            say("--prefer-peer   Prefer a compatible peer for $work.")
             say("--no-peers      Disable peers and skip loading their configuration.")
             say("Without --peer, use THORN_PEERS or the config's default list.")
         }
@@ -259,14 +264,16 @@ priv fn show_plan(p: thorn.Plan) needs { thorn.Runtime, Console } {
     for i in 0..count {
         let step = p.steps[i]
         let a = step.action
-        let kind = if a.files.len() > 0 { "compose" } else if a.archives.len() > 0 { "unpack" } else { "build" }
+        let check = p.checks.contains(i)
+        let kind = if check { "check" } else if a.files.len() > 0 { "compose" } else if a.archives.len() > 0 { "unpack" } else { "build" }
         let root = p.roots.contains(i)
-        let mark = if root { ink(on,"36","◆") } else { ink(on,"2","·") }
-        let name = ink(on && root,"1",step.label())
-        let target = if root { "  ${ink(on,"2",a.platform)}" } else { "" }
+        let mark = if check { ink(on,"36","◇") } else if root { ink(on,"36","◆") } else { ink(on,"2","·") }
+        let name = ink(on && (root || check),"1",step.label())
+        let target = if root || check { "  ${ink(on,"2",a.platform)}" } else { "" }
         say("$mark  ${ink(on,"2",pad(kind,9))}$name$target")
     }
-    say("\n${ink(on,"2","◆ output    · input    --json for details")}\n")
+    let checks = if p.checks.len() == 0 { "" } else { "◇ check    " }
+    say("\n${ink(on,"2","◆ output    ${checks}· input    --json for details")}\n")
 }
 
 /// Only print version changes, never the internal registry keys or bundle hashes.

@@ -47,6 +47,26 @@ function task(name) {
 }
 export default [task("left"), task("right")]
 JS
+mkdir -p data/check-source/{.cache-local,nested}
+printf 'check result\n' >data/check-source/nested/payload
+printf 'ignored\n' >data/check-source/.cache-local/junk
+printf 'ignored\n' >data/check-source/nested/scratch.tmp
+cat >data/checks.js <<'JS'
+const source = {path: "./check-source", exclude: [".cache-local", "*.tmp"]}
+const input = thorn.build({
+  name: "check-input",
+  source,
+  script: 'test ! -e .cache-local && test ! -e nested/scratch.tmp && cat nested/payload > "$out/value"'
+})
+const unit = thorn.check({
+  name: "unit",
+  source,
+  inputs: [input],
+  env: {VALUE: input.path("value")},
+  script: 'test ! -e .cache-local && test ! -e nested/scratch.tmp && test -f nested/payload && cat "$VALUE"'
+})
+export default {input, checks: [unit]}
+JS
 if [[ $(uname -s) == Linux ]]; then cpus=$(nproc); else cpus=$(getconf _NPROCESSORS_ONLN); fi
 expectation=serial
 if (( cpus >= 2 )); then expectation=overlap; fi
@@ -60,7 +80,7 @@ printf 'started:%s '$pid'\n' hello dead bad launch >expected
 head -4 events | cmp - expected
 printf 'started:%s '$pid'\n' left right >expected
 sed -n '5,6p' events | sort | cmp - expected
-printf 'started:loopback:hello %s\n' "$pid" >expected
+printf 'started:%s %s\n' loopback:hello "$pid" check-input "$pid" unit "$pid" unit "$pid" >expected
 tail -n +7 events | cmp - expected
 [[ $("$tmp/data/bin/hello") == hello ]]
 # Hosts reach the engine only through open().
@@ -82,4 +102,4 @@ rm -rf sealed
 rm -rf app
 cp -R "$repo/examples/embed/app" app
 ./thorn/build-app demo.main demo
-echo "standalone Blood host, leases, local sandbox $expectation, source digest, and peer passed"
+echo "standalone Blood host, leases, local sandbox $expectation, source digest, checks, and peer passed"

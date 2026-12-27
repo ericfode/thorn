@@ -98,6 +98,18 @@ priv fn show_result(result: thorn.Build, shell: bool) needs { thorn.Runtime, Con
     event(2,"✓","32",status,"${std.text.join(labels,", ")}  ${ink(color(2),"2",note)}")
 }
 
+priv fn show_test_result(result: thorn.TestResult) needs { std.sys.Stdio, Console } {
+    for check in result.checks {
+        let mode = if check.reused { "cached" } else { "executed" }
+        say("${check.name} ${check.status} ($mode)")
+        if check.output != "" {
+            let _ = try std.sys.Stdio.write_out(check.output)
+            if !check.output.ends_with("\n") { say("") }
+        }
+    }
+    say("${result.passed} passed · ${result.executed} executed · ${result.reused} reused")
+}
+
 priv fn show_changes(changes: Vec<thorn.Change>, bin: str) needs { thorn.Runtime, Console } {
     let installing = false
     for change in changes {

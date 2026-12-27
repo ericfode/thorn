@@ -214,7 +214,47 @@ thorn run -- hello
 
 `thorn.build()` returns a description. `plan` shows the graph. `build` executes the work and prints the output path. Run it again and look for `cached`. Change `hello.c` and build again: you get a new path and the original stays intact.
 
-The script runs inside Casket with a writable copy of `src`, an empty home, temporary storage and no network, not even the host's loopback. Only a [fetch step](#fetch-dependencies) gets the network. Only declared outputs survive. Interactive shells and `thorn run` have ordinary host access.
+The script runs inside Casket with a writable copy of `src`, an empty home, temporary storage and no network, including the host's loopback. [Fetch steps](#fetch-dependencies) and [checks](#test-a-project) can request network access. Only declared outputs survive a build. Interactive shells and `thorn run` have ordinary host access.
+
+## Test a project
+
+Put `hello` on its own line in `message.txt` and save this recipe as `project.js`:
+
+```js
+const app = thorn.build({
+  name: "app",
+  source: { path: ".", exclude: [".cache-local", "*.tmp"] },
+  script: 'cat message.txt > "$out/message.txt"',
+})
+const unit = thorn.check({
+  name: "unit",
+  inputs: [app],
+  env: { MESSAGE: app.path("message.txt") },
+  script: 'test "$(cat "$MESSAGE")" = hello && cat "$MESSAGE"',
+})
+export default { app, checks: [unit] }
+```
+
+```sh
+thorn test                         # all exported checks in the current project
+thorn test unit                    # only unit
+thorn test ./project.js unit       # point at a recipe explicitly
+thorn test ./another-worktree unit # discover the recipe in another directory
+thorn test --logs --json unit      # include the captured transcript
+thorn test --fresh unit            # run unit locally again
+```
+
+`thorn test [target] [check-selector...]` accepts a recipe file (such as `project.js`) or an explicit directory path (such as `./checkout`) as its first positional argument. Bare names select checks. Multiple selectors run once each in export order. An unknown selector lists the available checks.
+
+A check has a unique package-style name and exactly one of `script` or `run`. For an executable, use `run: [app.path("bin/demo"), "arg"]`. `inputs` accepts ordinary packages, their named output slots and their `.path()` references. Pass a resolved path to the program through `env` or `run`. Checks also accept `version`, `source`, `tools`, `env`, `requires`, `hostLibs`, `network`, `platform` and `runsOn`. `network: true` requests network access under the builder's policy. The check's `platform` defaults to the evaluation platform, and `runsOn` defaults to that platform. Use `--platform` to set the evaluation platform.
+
+`thorn test` builds the selected checks' dependencies and runs the checks in the build sandbox. `thorn build` and activation commands select ordinary package roots. `thorn plan` and `thorn why` include checks, and `thorn lock` and `thorn update` cover inputs from both graphs. The harness reserves each check's `out` for its success receipt and transcript. Where a recipe needs an input, tool or reusable output, declare an ordinary build.
+
+Thorn binds each check's cache identity to the canonical digests of its inputs. Matching worktrees sharing a store can reuse a verified passing receipt. Only a successful check publishes a receipt, and a nonzero exit surfaces a diagnostic tail. Human output shows each check as `passed (cached)` or `passed (executed)`. `--logs` displays the captured stdout and stderr for successful checks, including cached ones. `--json` returns the outcomes in `checks` and the `passed`, `executed` and `reused` counts. An outcome includes the check name, ID, digest, status and reuse flag. It includes `output` when requested and nonempty. Both modes count checks independently of dependency work.
+
+`--fresh` reruns the selected checks locally and uses the usual cache for their dependencies. It requires a local builder compatible with each check's `runsOn`. An identical rerun keeps the existing receipt. A change to the canonical receipt or transcript is an integrity error, and Thorn keeps the previous valid record.
+
+`thorn test --peer linux-box --prefer-peer unit` favors a compatible [peer](#use-a-remote-builder) on a cache miss. A check declared by a local worktree requires `allow_private: true` on the peer, including for inventory queries. Checks run recipe code. Trust the recipe and the peer that executes it or provides its result. Logs can contain private data and are stored with the receipt on the builder and the client, even when `--logs` is omitted. Use `--no-peers` to disable peer connections for the invocation.
 
 ## Use another package's files
 
@@ -369,7 +409,9 @@ Each entry requires a unique `name`, the builder's `platform` (`linux-amd64`, `d
 
 `default` is an ordered list of aliases and defaults to `[]`. Thorn validates the whole file, including unused entries and defaults. Lists must name distinct configured peers. `thorn peers` lists all configured peers, `thorn peers probe linux-box` checks one, and `thorn peers status --json` probes every alias.
 
-For `build`, `pack`, `run`, `shell`, `install`, `sync`, `lock` and `update`, repeated `--peer NAME` flags override `THORN_PEERS=name1,name2`, which overrides `default`. An empty `THORN_PEERS` selects no peers. `--prefer-peer` favors a compatible remote builder on a cache miss. Use `--no-peers` to bypass peer configuration entirely. It conflicts with `--peer` and `--prefer-peer`. Put Thorn flags before the package in `thorn run` or before the `--` that introduces an explicit command.
+For `build`, `test`, `pack`, `run`, `shell`, `install`, `sync`, `lock` and `update`, repeated `--peer NAME` flags override `THORN_PEERS=name1,name2`, which overrides `default`. An empty `THORN_PEERS` selects no peers. `--prefer-peer` favors a compatible remote builder on a cache miss. Use `--no-peers` to bypass peer configuration entirely. It conflicts with `--peer` and `--prefer-peer`. Put Thorn flags before the package in `thorn run` or before the `--` that introduces an explicit command.
+
+Probe and status report the peer's advertised features. Thorn selects peers advertising `thorn-check-v1` for checks and `source-exclude-v1` for actions with source filters.
 
 On the builder, install Thorn for a dedicated account with its own store. Add a restricted key to that account's `authorized_keys`, substituting the client's public key.
 
@@ -465,11 +507,22 @@ stage_install /usr/local make install
 
 It runs the command with `DESTDIR="$out"`, moves everything under `$out/usr/local` (including dotfiles, merging into existing directories) into `$out/`, and removes the empty staging prefix directories. Use it instead of `mv "$out/usr/local"/* "$out/"`, which misses dotfiles and leaves `$out/usr` behind.
 
-- `source: "."` snapshots the recipe directory. The root `.git` entry is ignored, so matching Git worktrees share a source digest. Nested `.git` entries, ignored files and dirty edits count as source. A Git address as a source fetches files without adopting the upstream recipe. HTTPS sources strip one top-level directory by default. Set `strip: 0` for a flat tar or ZIP archive, or `file: "tool"` for a standalone file. Specify `{ url, sha256 }` to verify the first download. Otherwise `thorn lock` can record a first-use digest.
-- `THORN_CORES` sets the per-invocation CPU budget from `1` to `16` and defaults to `4`. Independent steps can overlap. Each script receives its grant through `THORN_CORES`, `MAKEFLAGS=-j<N>`, `CARGO_BUILD_JOBS=N`, `GOMAXPROCS=N` and `CMAKE_BUILD_PARALLEL_LEVEL=N`. Explicit recipe settings take precedence. Scheduler grants leave v5 build keys unchanged.
-- `THORN_LOCAL_JOBS` sets the shared local CPU budget for all processes using one `THORN_HOME`, including incoming peer builds. Set it from `1` to `16` or override it with `--local-jobs N` after the Thorn command. An unset value uses the available host CPUs, which also cap explicit values. Use a consistent limit for callers sharing a store. The budget is cooperative and applies to local execution. Cache hits, plans and profile listings can proceed while all permits are in use. Concurrent requests for the same cold action share one execution and reuse its verified result.
+- `source: "."` snapshots the recipe directory. For local directories, you can [exclude paths](#filter-a-local-source) from the snapshot. A Git address as a source fetches files without adopting the upstream recipe. HTTPS sources strip one top-level directory by default. Set `strip: 0` for a flat tar or ZIP archive, or `file: "tool"` for a standalone file. Specify `{ url, sha256 }` to verify the first download. Otherwise `thorn lock` can record a first-use digest.
+- `THORN_CORES` sets the per-invocation CPU budget from `1` to `16` and defaults to `4`. `thorn test --cores N` overrides it. Independent steps can overlap. Each script receives its grant through `THORN_CORES`, `MAKEFLAGS=-j<N>`, `CARGO_BUILD_JOBS=N`, `GOMAXPROCS=N` and `CMAKE_BUILD_PARALLEL_LEVEL=N`. Explicit recipe settings take precedence. Scheduler grants leave v5 build keys unchanged.
+- `THORN_LOCAL_JOBS` sets the shared local CPU budget for all processes using one `THORN_HOME`, including local checks, builds in linked Git worktrees and incoming peer work. Set it from `1` to `16` or override it with `--local-jobs N` after the Thorn command. An unset value uses the available host CPUs, which also cap explicit values. Use a consistent limit for callers sharing a store. The budget is cooperative and applies to local execution. Cache hits, plans and profile listings can proceed while all permits are in use. When multiple worktrees request the same cold action with caching, they share one execution and reuse its verified result.
 - `THORN_HOME` selects the store (default `~/.local/share/thorn`). `THORN_REGISTRY` selects another registry checkout. `THORN_OFFLINE=1` requires all inputs to be cached.
 - Only use trusted recipes. The sandbox isolates build inputs; it isn't a boundary for hostile programs. On Linux a PID namespace stops every process when the build ends. macOS has none: a process that leaves the build's process group, such as a daemon or `setsid` child, keeps running after the build. See [MACOS.md](MACOS.md#recipe-portability).
+
+## Filter a local source
+
+`source: { path: ".", exclude: [".cache-local", "*.tmp", "gen/*/scratch"] }` applies the same filter when computing the source digest and copying files into the sandbox. Use `"."` or `"./subdir"` as the path. Excludes apply only to local directories.
+
+- A literal such as `.cache-local` matches at the source root. A slashless pattern with `*`, such as `*.tmp`, matches a basename at any depth.
+- A pattern with a slash matches the whole root-relative path. `gen/*/scratch` matches `gen/demo/scratch`. Each `*` matches zero or more bytes within one path segment.
+- Matching is case-sensitive. A matching directory is pruned with all its contents. `*` is the only wildcard.
+- Patterns are distinct, nonempty relative strings. Thorn rejects absolute paths, backslashes, colons, control characters and empty, `.` or `..` segments.
+
+Thorn always skips the source root's `.git` entry, so a Git worktree's metadata does not affect an otherwise identical snapshot. Nested `.git` entries, `thorn.lock`, untracked files, Git-ignored files and dirty edits count as inputs unless excluded.
 
 ## Fetch dependencies
 
@@ -541,4 +594,4 @@ Offline on Linux: `tests/cli.sh`, `catalog.sh`, `discover.sh`, `registry.sh`, `r
 
 The [five-tool environment](examples/project.js) exercises Git, Python, Node, PostgreSQL and ripgrep, and `tests/slow-acceptance.sh` verifies it. The routine tests cover scoped overrides, Git locking, using a cached build offline, real shared libraries and cross-compilation. See [Releasing](RELEASING.md) for the local build and publication process.
 
-The offline suite on both hosts runs `tests/peers.sh` and `tests/concurrency.sh` using Python 3. The concurrency suite exercises linked worktrees, local CPU permits, crash recovery and GC, and requires at least two available CPUs. Run `tests/peer-cross.sh` on macOS for the foreign build and restore round trip. It uses an AMD64 Docker container or an SSH destination in `THORN_CROSS_PEER` with a matching Linux AMD64 Thorn on its PATH and shell access for disposable test stores.
+The offline suite on both hosts runs `tests/peers.sh`, `tests/concurrency.sh` and `tests/checks.sh` using Python 3. The concurrency suite exercises linked worktrees, local CPU permits, crash recovery and GC, and requires at least two available CPUs. The check suite measures execution, replay and peer privacy across worktrees. Run `tests/peer-cross.sh` on macOS for the foreign build and restore round trip. It uses an AMD64 Docker container or an SSH destination in `THORN_CROSS_PEER` with a matching Linux AMD64 Thorn on its PATH and shell access for disposable test stores.

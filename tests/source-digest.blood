@@ -27,6 +27,66 @@ priv fn source_mtime(path: str, stamp: std.time.Timestamp) needs { Machine } fai
     try { std.sys.Fs.set_times(path, .Omit, .At { value: stamp })? } catch { _ => fail problem("cannot set mtime on $path") }
 }
 
+priv fn filtered_digest(path: str, patterns: str) -> str needs { Machine } fails { Problem } {
+    Sys.digest_source_filtered(c(path)?, c(patterns)?) ?? fail problem("cannot digest filtered source: $path")
+}
+
+priv fn test_filtered_source_digest(base: str) needs { Machine } fails { Problem } {
+    let source = "$base/worktree"
+    let staged = "$base/copied"
+    let patterns = "*.tmp\ngen/*/scratch\nliteral.txt\nroot-only"
+    let kept = ["important.TMP", "nested/literal.txt", "nested/root-only/keep", "nested/.git/config",
+        "gen/one/two/scratch/keep", "nested/gen/one/scratch/keep"]
+    for path in kept {
+        mkdir(parent("$source/$path"))?
+        write("$source/$path", "kept\n")?
+    }
+    let baseline = normalized_digest(source)?
+    require_source(filtered_digest(source, patterns)? == baseline, "patterns removed a retained path")?
+
+    let dropped = [".git/config", "scratch.tmp", "nested/.tmp", "nested/blocked.tmp/sub/file",
+        "gen/one/scratch/note", "literal.txt", "root-only/sub/file"]
+    for path in dropped {
+        mkdir(parent("$source/$path"))?
+        write("$source/$path", "excluded\n")?
+    }
+    ok(Sys.copy_filtered(c(source)?, c(staged)?, c(patterns)?))?
+    let predicted = filtered_digest(source, patterns)?
+    require_source(predicted == baseline, "excluded files changed the filtered source digest")?
+    require_source(predicted == digest(staged)?, "filtered SOURCE differs from filtered COPY+PACK")?
+    for path in kept {
+        require_source(exists("$staged/$path")?, "filtered COPY removed $path")?
+    }
+    for path in [".git", "scratch.tmp", "nested/.tmp", "nested/blocked.tmp", "gen/one/scratch", "literal.txt", "root-only"] {
+        require_source(!exists("$staged/$path")?, "filtered COPY retained $path")?
+    }
+
+    write_scratch("$source/nested/literal.txt", "edited\n")?
+    let edited = filtered_digest(source, patterns)?
+    require_source(edited != baseline, "a nested file matching a root literal was ignored")?
+    remove(staged)?
+    ok(Sys.copy_filtered(c(source)?, c(staged)?, c(patterns)?))?
+    require_source(edited == digest(staged)?, "edited SOURCE differs from filtered COPY+PACK")?
+}
+
+priv fn test_source_recipe(base: str) needs { Machine } fails { Problem } {
+    mkdir("$base/recipe")?
+    let recipe = "$base/recipe/filtered.js"
+    let target = Target { recipe: recipe.clone() }
+    let engine = open(Options { home: "$base/home", offline: true })?
+    write_scratch(recipe, "export default thorn.check({name:'unit',source:{path:'.',exclude:['z','*.tmp','a']},script:'true'})")?
+    let plan = engine.plan(target)?
+    let source = plan.steps[plan.checks[0]].action.source
+    require_source(source.local == "." && source.exclude == ["*.tmp", "a", "z"], "local path alias and sorted patterns")?
+
+    for invalid in ["{path:'.',exclude:[1]}", "{path:'.',exclude:'*.tmp'}", "{path:'.',exclude:['z','a','z']}",
+        "{url:'https://example.invalid/archive',exclude:['*.tmp']}"] {
+        write_scratch(recipe, "export default thorn.check({name:'unit',source:$invalid,script:'true'})")?
+        let message = try { let _ = engine.plan(target)?; "" } catch { err => err.message.clone() }
+        require_source(message.contains("source.exclude"), "expected a source.exclude error for $invalid")?
+    }
+}
+
 pub fn test_source_digest(base: str) needs { Machine } fails { Problem } {
     let fixture = "$base/source-digest"
     let source = "$fixture/worktree"
@@ -77,4 +137,6 @@ pub fn test_source_digest(base: str) needs { Machine } fails { Problem } {
     require_source(after.inode == before.inode && after.len == before.len && after.modified.ns == before.modified.ns,
         "file identity, size or mtime changed during dirty edit")?
     require_source(source_parity(source, staged, "same-size edit with restored mtime")? != original, "dirty edit was not hashed")?
+    test_filtered_source_digest("$fixture/filtered")?
+    test_source_recipe(fixture)?
 }

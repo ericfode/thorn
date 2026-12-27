@@ -135,7 +135,7 @@ priv fn build_peers(flags: PeerFlags) -> Vec<thorn.Peer> needs { std.sys.Env, st
 
 priv fn peer_build_command(mode: str) -> bool {
     match mode {
-        "build" | "pack" | "run" | "shell" | "install" | "sync" | "lock" | "update" => true,
+        "build" | "test" | "pack" | "run" | "shell" | "install" | "sync" | "lock" | "update" => true,
         _ => false,
     }
 }
@@ -177,7 +177,7 @@ priv fn serve_command(args: Vec<str>) needs { thorn.Runtime } fails { thorn.Prob
         return
     }
     let (options, local_jobs) = serve_options(args)?
-    provide { thorn.Silent } { thorn.open(settings(local_jobs)?)?.serve(options)? }
+    provide { thorn.Silent } { thorn.open(settings(local_jobs, .None)?)?.serve(options)? }
 }
 
 @derive(std.Json)
@@ -213,7 +213,7 @@ priv fn peers_command(args: Vec<str>, json: bool) -> u8 needs { thorn.Machine, C
         list_peers(peers, width, json)
         return 0u8
     }
-    let opts = settings(.None)?
+    let opts = settings(.None, .None)?
     opts.peers = peers.clone()
     let engine = thorn.open(opts)?
     if verb == "probe" {
@@ -261,12 +261,13 @@ priv fn list_peers(peers: Vec<thorn.Peer>, width: u64, json: bool) needs { thorn
 }
 
 priv fn peer_status_heading(width: u64) needs { thorn.Runtime, Console } {
-    say("${pad("PEER",width)}${pad("PLATFORM",17)}${pad("JOBS",10)}${pad("MODE",13)}NETWORK")
+    say("${pad("PEER",width)}${pad("PLATFORM",17)}${pad("JOBS",10)}${pad("MODE",13)}${pad("NETWORK",10)}FEATURES")
 }
 
 priv fn show_peer_status(peer: thorn.PeerStatus, width: u64) needs { thorn.Runtime, Console } {
     let jobs = "${peer.busy}/${peer.max_jobs}"
     let mode = if peer.cache_only { "cache only" } else { "builder" }
     let network = if peer.allow_network { "allowed" } else { "off" }
-    say("${pad(peer.name,width)}${pad(peer.builder.platform,17)}${pad(jobs,10)}${pad(mode,13)}$network")
+    let features = if peer.features.len() == 0 { "-" } else { std.text.join(peer.features, ", ") }
+    say("${pad(peer.name,width)}${pad(peer.builder.platform,17)}${pad(jobs,10)}${pad(mode,13)}${pad(network,10)}$features")
 }
